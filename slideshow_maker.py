@@ -22,11 +22,16 @@ import glob as _glob
 import concurrent.futures
 from pathlib import Path
 
+# On Windows, prevent a console window from flashing for each ffmpeg/ffprobe
+# subprocess. CREATE_NO_WINDOW only exists on Windows; 0 is a no-op elsewhere.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 
 def _find_and_patch_ffmpeg_path() -> None:
     """Add ffmpeg to PATH if installed via winget but not yet on PATH."""
     try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, timeout=5)
+        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
+                       timeout=5, creationflags=_NO_WINDOW)
         return
     except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         pass
@@ -105,7 +110,7 @@ def ffprobe_duration(path: str) -> float:
             ["ffprobe", "-v", "quiet",
              "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW,
         )
         return float(r.stdout.strip())
     except Exception:
@@ -161,6 +166,7 @@ class SlideshowMaker(tk.Tk):
         self._preview_job:  str | None = None             # pending after() id
         self._drag_idx:     int | None = None
         self._invalid_files: set[str] = set()             # files ffprobe can't open
+        self._durations: dict[str, float] = {}            # cached ffprobe durations
         self._validation_stop = threading.Event()         # set this to abort validation
 
         # Title image
@@ -549,44 +555,67 @@ class SlideshowMaker(tk.Tk):
             return True
         return False
 
-    def _probe_file(self, path: str) -> bool:
-        """Returns True if ffprobe can open and read the file."""
+    def _probe_file(self, path: str) -> float | None:
+        """Probe a file with ffprobe. Returns its duration in seconds if it can
+        be opened and read, or None if ffprobe fails (file is unusable)."""
         try:
             result = subprocess.run(
                 ["ffprobe", "-v", "error",
                  "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1",
                  path],
-                capture_output=True, timeout=5,
+                capture_output=True, text=True, timeout=5,
+                creationflags=_NO_WINDOW,
             )
-            return result.returncode == 0
+            if result.returncode != 0:
+                return None
+            try:
+                return float(result.stdout.strip())
+            except ValueError:
+                return 0.0  # opened fine but no duration (e.g. some images)
         except Exception:
-            return False
+            return None
 
     def _validate_files_async(self, paths: list[str]) -> None:
-        """Probe each newly added file in a background thread; mark invalid ones.
-        Stops immediately if _validation_stop is set (e.g. when render begins)."""
+        """Probe each newly added file in a background thread; cache its duration
+        and mark invalid ones. Stops immediately if _validation_stop is set
+        (e.g. when render begins)."""
         self._validation_stop.clear()
 
         def _run():
+            cached_any = False
             for path in paths:
                 if self._validation_stop.is_set():
                     break
                 if path not in self.media_files:
                     continue  # was removed before we got to it
-                if not self._probe_file(path):
+                dur = self._probe_file(path)
+                if dur is None:
                     self._invalid_files.add(path)
-                    self.after(0, self._refresh_list)
+                    self.after(0, self._refresh_list)  # show the [!] marker now
+                else:
+                    self._durations[path] = dur
+                    cached_any = True
+            # One final refresh so the estimate reflects all cached durations
+            # (avoids rebuilding the whole listbox once per file).
+            if cached_any and not self._validation_stop.is_set():
+                self.after(0, self._refresh_list)
         threading.Thread(target=_run, daemon=True).start()
 
     def _remove_selected(self) -> None:
         for i in reversed(self._listbox.curselection()):
+            path = self.media_files[i]
             del self.media_files[i]
+            if path not in self.media_files:  # last reference removed
+                self._invalid_files.discard(path)
+                self._durations.pop(path, None)
         self._refresh_list()
 
     def _clear_all(self) -> None:
         if self.media_files and messagebox.askyesno("Clear All", "Remove all media files?"):
             self.media_files.clear()
+            self._invalid_files.clear()
+            self._durations.clear()
             self._refresh_list()
 
     def _move_up(self) -> None:
@@ -754,7 +783,8 @@ class SlideshowMaker(tk.Tk):
                 "-frames:v", "1",
                 "-f", "image2", tmp,
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=20)
+            result = subprocess.run(cmd, capture_output=True, timeout=20,
+                                    creationflags=_NO_WINDOW)
 
             if result.returncode == 0 and os.path.exists(tmp):
                 # Must create PhotoImage on main thread; schedule it
@@ -762,6 +792,8 @@ class SlideshowMaker(tk.Tk):
             else:
                 self.after(0, lambda: self._preview_lbl.config(
                     image="", text="No preview\navailable"))
+                if os.path.exists(tmp):
+                    os.remove(tmp)
         except Exception:
             self.after(0, lambda: self._preview_lbl.config(
                 image="", text="No preview\navailable"))
@@ -813,12 +845,16 @@ class SlideshowMaker(tk.Tk):
             pass
 
     def _update_estimate(self) -> None:
+        # Reads only from the duration cache (populated off-thread during
+        # validation) so it never blocks the UI with ffprobe. Videos whose
+        # duration isn't known yet fall back to the photo duration.
         dur = max(0.5, self.photo_dur.get())
-        total = sum(
-            dur if Path(p).suffix.lower() in IMAGE_EXTS
-            else (ffprobe_duration(p) or dur)
-            for p in self.media_files
-        )
+        total = 0.0
+        for p in self.media_files:
+            if Path(p).suffix.lower() in IMAGE_EXTS:
+                total += dur
+            else:
+                total += self._durations.get(p) or dur
         self._est_lbl.config(text=f"{int(total//60)}:{int(total%60):02d}")
 
     def _browse_title_image(self) -> None:
@@ -848,7 +884,8 @@ class SlideshowMaker(tk.Tk):
 
     def _check_ffmpeg(self) -> None:
         try:
-            subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, timeout=10)
+            subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
+                           timeout=10, creationflags=_NO_WINDOW)
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
             messagebox.showerror(
                 "ffmpeg Not Found",
@@ -980,11 +1017,15 @@ class SlideshowMaker(tk.Tk):
             for p in files:
                 all_inputs.append((p, None))
 
-            total_dur = (title_dur if title_image else 0.0) + sum(
-                photo_dur if Path(p).suffix.lower() in IMAGE_EXTS
-                else (ffprobe_duration(p) or photo_dur)
-                for p in files
-            )
+            # Reuse durations cached during validation; probe (on this worker
+            # thread, where blocking is fine) only for any still-unknown video.
+            total_dur = title_dur if title_image else 0.0
+            for p in files:
+                if Path(p).suffix.lower() in IMAGE_EXTS:
+                    total_dur += photo_dur
+                else:
+                    cached = self._durations.get(p)
+                    total_dur += cached or (ffprobe_duration(p) or photo_dur)
 
             vf = (
                 f"scale={res}:force_original_aspect_ratio=decrease,"
@@ -1037,6 +1078,7 @@ class SlideshowMaker(tk.Tk):
                     cmd,
                     stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace",
+                    creationflags=_NO_WINDOW,
                 )
                 with self._procs_lock:
                     self._ffmpeg_procs.append(proc)
@@ -1102,6 +1144,7 @@ class SlideshowMaker(tk.Tk):
                 concat_cmd,
                 stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace",
+                creationflags=_NO_WINDOW,
             )
             _, stderr = self._ffmpeg_proc.communicate()
             if self._ffmpeg_proc.returncode != 0 and self._rendering:
@@ -1176,7 +1219,8 @@ class SlideshowMaker(tk.Tk):
                 "-vn", "-c:a", "aac", "-b:a", "192k",
                 audio_out,
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=300)
+            result = subprocess.run(cmd, capture_output=True, timeout=300,
+                                    creationflags=_NO_WINDOW)
             if result.returncode != 0:
                 raise RuntimeError(
                     "Failed to concatenate audio files.\n\n"
@@ -1199,6 +1243,7 @@ class SlideshowMaker(tk.Tk):
             cmd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
+            creationflags=_NO_WINDOW,
         )
         stderr_lines: list[str] = []
         assert self._ffmpeg_proc.stderr is not None
