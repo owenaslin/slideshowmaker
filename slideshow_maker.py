@@ -13,6 +13,7 @@ Requirements:
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+import ctypes
 import subprocess
 import os
 import shutil
@@ -37,6 +38,7 @@ def _find_and_patch_ffmpeg_path() -> None:
         return
 
     for d in [
+        os.path.join(os.path.expanduser("~"), ".slideshow_maker_bin"),
         os.path.join(os.environ.get("PROGRAMFILES", ""), "ffmpeg", "bin"),
         r"C:\ProgramData\chocolatey\bin",
         os.path.join(os.environ.get("USERPROFILE", ""), "scoop", "shims"),
@@ -112,6 +114,19 @@ def ffprobe_duration(path: str) -> float:
         return 0.0
 
 
+def ffprobe_has_audio(path: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet",
+             "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=15,
+        )
+        return "audio" in r.stdout
+    except Exception:
+        return False
+
+
 def make_hover(btn: tk.Button, normal: str, hover: str) -> None:
     btn.bind("<Enter>", lambda _: btn.config(bg=hover))
     btn.bind("<Leave>", lambda _: btn.config(bg=normal))
@@ -138,9 +153,14 @@ class SlideshowMaker(tk.Tk):
     def __init__(self):
         super().__init__()
 
+        # HiDPI: sync Tk's font scaling to this monitor so point-sized fonts
+        # render crisply and at the right physical size (awareness is enabled in
+        # the entry point, before this window exists).
+        dpi = self.winfo_fpixels("1i")          # px per inch on this monitor
+        self._scale = dpi / 96.0                # 1.0 @100%, 1.5 @150%
+        self.tk.call("tk", "scaling", dpi / 72.0)
+
         self.title("Video Slideshow Maker")
-        self.geometry("1150x780")
-        self.minsize(900, 620)
         self.configure(bg=DARK_BG)
 
         # State
@@ -152,6 +172,14 @@ class SlideshowMaker(tk.Tk):
         self.fps          = tk.StringVar(value="30")
         self.loop_music   = tk.BooleanVar(value=True)
         self.mute_videos  = tk.BooleanVar(value=False)
+        self.transition_type = tk.StringVar(value="Crossfade")
+        self.transition_dur  = tk.DoubleVar(value=1.0)
+        self.use_ken_burns   = tk.BooleanVar(value=True)
+        self.use_blur_bg     = tk.BooleanVar(value=True)
+        self.captions: dict[str, str] = {}
+        self.use_ducking     = tk.BooleanVar(value=True)
+        self.sync_to_beat    = tk.BooleanVar(value=False)
+        self.cached_bpm      = 120.0
 
         self._ffmpeg_proc:  subprocess.Popen | None = None
         self._ffmpeg_procs: list[subprocess.Popen] = []   # parallel clip workers
@@ -170,7 +198,19 @@ class SlideshowMaker(tk.Tk):
 
         self._apply_style()
         self._build_ui()
+        self._size_and_center()
         self.after(200, self._check_ffmpeg)
+
+    def _size_and_center(self) -> None:
+        """Pick a window size proportional to the actual screen (capped at the
+        comfortable max, DPI-scaled) and center it so it fits a 13" laptop."""
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(int(sw * 0.92), int(1150 * self._scale))
+        h = min(int(sh * 0.90), int(760 * self._scale))   # 0.90 leaves room for taskbar
+        x = (sw - w) // 2
+        y = max(0, (sh - h) // 2 - int(20 * self._scale))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(int(820 * self._scale), int(540 * self._scale))
 
     # ------------------------------------------------------------------
     # Style
@@ -196,7 +236,7 @@ class SlideshowMaker(tk.Tk):
 
     def _build_ui(self) -> None:
         # Header
-        hdr = tk.Frame(self, bg=PANEL_BG, pady=10, padx=16)
+        hdr = tk.Frame(self, bg=PANEL_BG, pady=6, padx=16)
         hdr.pack(fill="x")
         tk.Label(hdr, text="🎬  Video Slideshow Maker",
                  font=("Segoe UI", 15, "bold"), bg=PANEL_BG, fg=TEXT).pack(side="left")
@@ -260,7 +300,7 @@ class SlideshowMaker(tk.Tk):
         self._build_preview_panel(left)
 
     def _build_preview_panel(self, parent: tk.Frame) -> None:
-        frame = tk.Frame(parent, bg=PANEL_BG, height=PREVIEW_H + 20)
+        frame = tk.Frame(parent, bg=PANEL_BG, height=int((PREVIEW_H + 20) * self._scale))
         frame.pack(fill="x", pady=(6, 0))
         frame.pack_propagate(False)
 
@@ -296,10 +336,22 @@ class SlideshowMaker(tk.Tk):
         )
         self._preview_info.pack(fill="x", pady=(4, 0))
 
+        # Caption Entry UI
+        tk.Label(info_frame, text="Slide Text Caption:", font=("Segoe UI", 8),
+                 bg=PANEL_BG, fg=TEXT_DIM).pack(anchor="w", pady=(6, 0))
+        self._caption_var = tk.StringVar()
+        self._caption_entry = tk.Entry(
+            info_frame, textvariable=self._caption_var,
+            bg=BTN_BG, fg=TEXT, insertbackground=TEXT,
+            relief="flat", font=("Segoe UI", 9),
+        )
+        self._caption_entry.pack(fill="x", padx=(0, 14), pady=(2, 0))
+        self._caption_var.trace_add("write", self._on_caption_change)
+
     # ---- Right panel: settings + music playlist --------------------------
 
     def _build_right_panel(self, parent: tk.Frame) -> None:
-        right = tk.Frame(parent, bg=PANEL_BG, width=310)
+        right = tk.Frame(parent, bg=PANEL_BG, width=int(300 * self._scale))
         right.pack(side="right", fill="y", padx=(10, 0))
         right.pack_propagate(False)
 
@@ -380,6 +432,32 @@ class SlideshowMaker(tk.Tk):
         ttk.Checkbutton(parent, text="Mute original video audio",
                         variable=self.mute_videos).pack(padx=14, anchor="w", pady=(8, 0))
 
+        # ---- Transitions & Effects ----
+        section("Transitions & Effects")
+        lbl("Transition type:")
+        trans_cb = ttk.Combobox(parent, textvariable=self.transition_type,
+                                values=["None (Cut)", "Crossfade", "Dip to Black"], state="readonly", width=28)
+        trans_cb.pack(padx=14, anchor="w", pady=(2, 0))
+        trans_cb.bind("<<ComboboxSelected>>", lambda _: self._update_estimate())
+
+        lbl("Transition duration:")
+        trans_dur_row = tk.Frame(parent, bg=PANEL_BG)
+        trans_dur_row.pack(fill="x", padx=14, pady=(2, 0))
+
+        self._trans_dur_lbl = tk.Label(trans_dur_row, text="1.0 s", width=6,
+                                       font=("Segoe UI", 11, "bold"), bg=PANEL_BG, fg=TEXT)
+        self._trans_dur_lbl.pack(side="right")
+
+        ttk.Scale(trans_dur_row, from_=0.1, to=3.0, variable=self.transition_dur,
+                  orient="horizontal", command=self._on_trans_dur_change,
+                  ).pack(side="left", fill="x", expand=True)
+
+        ttk.Checkbutton(parent, text="Enable Ken Burns (pan & zoom)",
+                        variable=self.use_ken_burns).pack(padx=14, anchor="w", pady=(8, 0))
+
+        ttk.Checkbutton(parent, text="Blurry background fit",
+                        variable=self.use_blur_bg).pack(padx=14, anchor="w", pady=(8, 0))
+
         # ---- Title image ----
         section("Title Image")
 
@@ -451,6 +529,13 @@ class SlideshowMaker(tk.Tk):
         ttk.Checkbutton(parent, text="Loop playlist to fill slideshow",
                         variable=self.loop_music).pack(padx=14, anchor="w", pady=(6, 0))
 
+        ttk.Checkbutton(parent, text="Auto-duck music during videos",
+                        variable=self.use_ducking).pack(padx=14, anchor="w", pady=(6, 0))
+
+        ttk.Checkbutton(parent, text="Sync photo transitions to music beat",
+                        variable=self.sync_to_beat,
+                        command=lambda: self._update_estimate()).pack(padx=14, anchor="w", pady=(6, 0))
+
         # ---- Output ----
         section("Output")
         self._out_lbl = tk.Label(parent, text="No output path set",
@@ -465,7 +550,7 @@ class SlideshowMaker(tk.Tk):
         out_btn.pack(anchor="w", padx=14)
         make_hover(out_btn, BTN_BG, BTN_HOVER)
 
-        tk.Frame(parent, bg=PANEL_BG, height=20).pack()  # bottom padding
+        tk.Frame(parent, bg=PANEL_BG, height=10).pack()  # bottom padding
 
     # ---- Bottom bar ------------------------------------------------------
 
@@ -487,7 +572,7 @@ class SlideshowMaker(tk.Tk):
 
         self._render_btn = tk.Button(
             btn_row, text="▶   Create Slideshow", command=self._start_render,
-            bg=ACCENT, fg="white", relief="flat", padx=24, pady=11,
+            bg=ACCENT, fg="white", relief="flat", padx=24, pady=8,
             font=("Segoe UI", 12, "bold"), cursor="hand2",
             activebackground="#8a80ff", activeforeground="white",
         )
@@ -496,7 +581,7 @@ class SlideshowMaker(tk.Tk):
 
         self._cancel_btn = tk.Button(
             btn_row, text="Cancel", command=self._cancel_render,
-            bg="#6a2020", fg="white", relief="flat", padx=16, pady=11,
+            bg="#6a2020", fg="white", relief="flat", padx=16, pady=8,
             font=("Segoe UI", 10), cursor="hand2", state="disabled",
             activebackground=RED, activeforeground="white",
         )
@@ -541,7 +626,10 @@ class SlideshowMaker(tk.Tk):
             self._set_status("No supported media files found in that folder.")
 
     def _add_media_path(self, path: str) -> bool:
-        ext = Path(path).suffix.lower()
+        p = Path(path)
+        if p.name.startswith("._"):
+            return False  # silently skip Apple Double metadata files
+        ext = p.suffix.lower()
         if ext in AUDIO_EXTS:
             return False  # silently skip audio files
         if path not in self.media_files:
@@ -550,13 +638,10 @@ class SlideshowMaker(tk.Tk):
         return False
 
     def _probe_file(self, path: str) -> bool:
-        """Returns True if ffprobe can open and read the file."""
+        """Returns True if the file can be opened and its first frame decoded by ffmpeg."""
         try:
             result = subprocess.run(
-                ["ffprobe", "-v", "error",
-                 "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1",
-                 path],
+                ["ffmpeg", "-v", "error", "-i", path, "-vframes", "1", "-f", "null", "-"],
                 capture_output=True, timeout=5,
             )
             return result.returncode == 0
@@ -569,14 +654,25 @@ class SlideshowMaker(tk.Tk):
         self._validation_stop.clear()
 
         def _run():
-            for path in paths:
+            total = len(paths)
+            for idx, path in enumerate(paths, start=1):
                 if self._validation_stop.is_set():
-                    break
+                    return  # render started (or closing); leave status as-is
                 if path not in self.media_files:
                     continue  # was removed before we got to it
                 if not self._probe_file(path):
                     self._invalid_files.add(path)
                     self.after(0, self._refresh_list)
+                self.after(0, lambda c=idx, t=total: self._set_status(
+                    f"Validating media… {c}/{t}"))
+            if not self._validation_stop.is_set():
+                n   = len(self.media_files)
+                inv = sum(1 for p in self.media_files if p in self._invalid_files)
+                if inv:
+                    msg = f"Ready — {n} file(s) added, {inv} invalid (will be skipped)."
+                else:
+                    msg = f"Ready — {n} file(s) added and validated."
+                self.after(0, lambda m=msg: self._set_status(m))
         threading.Thread(target=_run, daemon=True).start()
 
     def _remove_selected(self) -> None:
@@ -700,6 +796,7 @@ class SlideshowMaker(tk.Tk):
         self._music_count_lbl.config(
             text=f"{n} song{'s' if n != 1 else ''}" if n else "No songs added"
         )
+        self._update_cached_bpm_async()
 
     # ------------------------------------------------------------------
     # Preview
@@ -737,6 +834,7 @@ class SlideshowMaker(tk.Tk):
                 target=self._load_preview, args=(p,), daemon=True
             ).start()
         )
+        self._caption_var.set(self.captions.get(path, ""))
 
     def _load_preview(self, path: str) -> None:
         """Run in background thread: generate thumbnail via ffmpeg, update UI."""
@@ -812,6 +910,10 @@ class SlideshowMaker(tk.Tk):
         except (ValueError, tk.TclError):
             pass
 
+    def _on_trans_dur_change(self, *_) -> None:
+        self._trans_dur_lbl.config(text=f"{self.transition_dur.get():.1f} s")
+        self._update_estimate()
+
     def _update_estimate(self) -> None:
         dur = max(0.5, self.photo_dur.get())
         total = sum(
@@ -819,6 +921,22 @@ class SlideshowMaker(tk.Tk):
             else (ffprobe_duration(p) or dur)
             for p in self.media_files
         )
+        if self.use_title_image.get() and self.title_image_path.get():
+            total += max(0.5, self.title_image_dur.get())
+
+        if self.transition_type.get() != "None (Cut)":
+            num_clips = len(self.media_files) + (1 if self.use_title_image.get() and self.title_image_path.get() else 0)
+            num_trans = max(0, num_clips - 1)
+            t_dur = self.transition_dur.get()
+            durs = [dur if Path(p).suffix.lower() in IMAGE_EXTS else (ffprobe_duration(p) or dur) for p in self.media_files]
+            if self.use_title_image.get() and self.title_image_path.get():
+                durs.insert(0, max(0.5, self.title_image_dur.get()))
+            if durs:
+                min_dur = min(durs)
+                t_dur = min(t_dur, min_dur / 2.0)
+            total -= num_trans * t_dur
+
+        total = max(0.0, total)
         self._est_lbl.config(text=f"{int(total//60)}:{int(total%60):02d}")
 
     def _browse_title_image(self) -> None:
@@ -850,13 +968,15 @@ class SlideshowMaker(tk.Tk):
         try:
             subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, timeout=10)
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-            messagebox.showerror(
+            if messagebox.askyesno(
                 "ffmpeg Not Found",
                 "ffmpeg was not found in your system PATH.\n\n"
-                "Windows:  winget install ffmpeg\n"
-                "macOS:    brew install ffmpeg\n"
-                "Linux:    sudo apt install ffmpeg",
-            )
+                "ffmpeg is required to process videos and generate slideshows.\n\n"
+                "Would you like to automatically download and install a static build of ffmpeg for Windows?"
+            ):
+                self._download_ffmpeg_async()
+            else:
+                self._set_status("Ready — Note: ffmpeg is missing.")
 
     # ------------------------------------------------------------------
     # Rendering
@@ -913,6 +1033,9 @@ class SlideshowMaker(tk.Tk):
             if not os.path.exists(tp):
                 messagebox.showerror("Title Image Not Found", f"Title image not found:\n{tp}")
                 return
+            if not self._probe_file(tp):
+                messagebox.showerror("Invalid Title Image", f"The title image file could not be parsed as a valid image:\n{tp}")
+                return
             title_image = tp
 
         self._rendering = True
@@ -968,6 +1091,7 @@ class SlideshowMaker(tk.Tk):
 
         tmpdir:              str | None = None
         clips_concat_path:  str | None = None
+        filter_script_path: str | None = None
         tmp_video:           str | None = None
         audio_tmp_to_delete: str | None = None
 
@@ -986,21 +1110,41 @@ class SlideshowMaker(tk.Tk):
                 for p in files
             )
 
-            vf = (
-                f"scale={res}:force_original_aspect_ratio=decrease,"
-                f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                f"fps={fps},format=yuv420p"
-            )
+            # If transitions are enabled, reduce total_dur accordingly
+            if self.transition_type.get() != "None (Cut)":
+                num_clips = len(all_inputs)
+                num_trans = max(0, num_clips - 1)
+                
+                durs = []
+                if title_image:
+                    durs.append(title_dur)
+                for p in files:
+                    if Path(p).suffix.lower() in IMAGE_EXTS:
+                        # Use beat synced duration if checked
+                        dur_val = photo_dur
+                        if self.sync_to_beat.get() and self.music_files:
+                            beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
+                            multiples = round(dur_val / beat_len)
+                            dur_val = max(1, multiples) * beat_len
+                        durs.append(dur_val)
+                    else:
+                        durs.append(ffprobe_duration(p) or photo_dur)
+                        
+                t_dur = self.transition_dur.get()
+                if durs:
+                    min_dur = min(durs)
+                    t_dur = min(t_dur, min_dur / 2.0)
+                total_dur = sum(durs) - num_trans * t_dur
 
             # ----------------------------------------------------------
             # Phase 1 — convert each file to a numbered temp clip in
-            # parallel.  User paths go directly to ffmpeg as argv (no
-            # concat-file quoting issues).  Clips get clean numeric names.
+            # parallel.  User paths go directly to ffmpeg as argv.
+            # Every clip is generated with video and audio streams.
             # ----------------------------------------------------------
             tmpdir = tempfile.mkdtemp()
             n      = len(all_inputs)
             clips  = [None] * n          # pre-allocated; workers fill by index
-            done   = [0]                 # shared counter (protected by lock below)
+            done   = [0]                 # shared counter
             lock   = threading.Lock()
 
             self.after(0, lambda: self._set_status(
@@ -1013,25 +1157,126 @@ class SlideshowMaker(tk.Tk):
                 clip = os.path.join(tmpdir, f"clip_{i:05d}.mp4")
                 ext  = Path(path).suffix.lower()
                 name = Path(path).name
-                dur  = clip_dur if clip_dur is not None else photo_dur
+                dur = clip_dur if clip_dur is not None else photo_dur
+                # Sync photo duration to music BPM if checked (skip for title image which has explicit clip_dur)
+                if ext in IMAGE_EXTS and clip_dur is None and self.sync_to_beat.get() and self.music_files:
+                    beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
+                    multiples = round(dur / beat_len)
+                    dur = max(1, multiples) * beat_len
+
+                d_frames = int(dur * float(fps))
+                rw, rh = res.split(":")
+
+                # Build the video filter pipeline dynamically for this clip
+                if ext in IMAGE_EXTS:
+                    if self.use_ken_burns.get():
+                        # Ken Burns Zoom/Pan requires zoompan filter.
+                        # Scale/pad first to target size to maintain aspect ratio, then zoompan
+                        if self.use_blur_bg.get():
+                            vf_prefix = (
+                                f"split[s0][s1];"
+                                f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
+                                f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                                f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2[composite];"
+                                f"[composite]zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}"
+                            )
+                        else:
+                            vf_prefix = (
+                                f"scale={rw}:{rh}:force_original_aspect_ratio=decrease,"
+                                f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                                f"zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}"
+                            )
+                    else:
+                        # Plain image (No Ken Burns)
+                        if self.use_blur_bg.get():
+                            vf_prefix = (
+                                f"split[s0][s1];"
+                                f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
+                                f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                                f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+                            )
+                        else:
+                            vf_prefix = (
+                                f"scale={res}:force_original_aspect_ratio=decrease,"
+                                f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
+                            )
+                else:
+                    # Video clip
+                    if self.use_blur_bg.get():
+                        vf_prefix = (
+                            f"split[s0][s1];"
+                            f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
+                            f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                            f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+                        )
+                    else:
+                        vf_prefix = (
+                            f"scale={res}:force_original_aspect_ratio=decrease,"
+                            f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
+                        )
+
+                # Add caption overlay if present
+                caption = self.captions.get(path, "")
+                if caption:
+                    arial_font = "C:/Windows/Fonts/arial.ttf"
+                    font_arg = f":fontfile='{arial_font}'" if os.path.exists(arial_font) else ""
+                    caption_esc = caption.replace("'", "'\\''").replace(":", "\\:")
+                    drawtext_filter = f"drawtext=text='{caption_esc}':x=(w-text_w)/2:y=h-100:fontsize=36:fontcolor=white{font_arg}:box=1:boxcolor=black@0.4:boxborderw=10"
+                    vf = f"{vf_prefix},{drawtext_filter},fps={fps},format=yuv420p"
+                else:
+                    vf = f"{vf_prefix},fps={fps},format=yuv420p"
+
+                # Set command inputs and mapping (adding silent audio where necessary)
+                has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and ffprobe_has_audio(path)
 
                 if ext in IMAGE_EXTS:
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-loop", "1", "-t", f"{dur:.3f}",
-                        "-i", path,
-                        "-vf", vf,
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                        "-threads", str(tpt), "-an", clip,
-                    ]
+                    if self.use_ken_burns.get():
+                        # For Ken Burns zoompan to function, pass a single frame input and let zoompan generate the frames
+                        cmd = [
+                            "ffmpeg", "-y",
+                            "-i", path,
+                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                            "-vf", vf,
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
+                            "-preset", "ultrafast", "-crf", "23",
+                            "-threads", str(tpt), clip,
+                        ]
+                    else:
+                        cmd = [
+                            "ffmpeg", "-y",
+                            "-loop", "1", "-t", f"{dur:.3f}",
+                            "-i", path,
+                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                            "-vf", vf,
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
+                            "-preset", "ultrafast", "-crf", "23",
+                            "-threads", str(tpt), clip,
+                        ]
                 else:
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-i", path,
-                        "-vf", vf,
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                        "-threads", str(tpt), "-an", clip,
-                    ]
+                    # Video clip
+                    if has_audio:
+                        cmd = [
+                            "ffmpeg", "-y",
+                            "-i", path,
+                            "-vf", vf,
+                            "-map", "0:v:0", "-map", "0:a:0",
+                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
+                            "-preset", "ultrafast", "-crf", "23",
+                            "-threads", str(tpt), clip,
+                        ]
+                    else:
+                        cmd = [
+                            "ffmpeg", "-y",
+                            "-i", path,
+                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                            "-vf", vf,
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
+                            "-preset", "ultrafast", "-crf", "23",
+                            "-threads", str(tpt), clip,
+                        ]
 
                 proc = subprocess.Popen(
                     cmd,
@@ -1074,39 +1319,126 @@ class SlideshowMaker(tk.Tk):
                 return
 
             # ----------------------------------------------------------
-            # Phase 2 — concatenate all clips with stream-copy (instant,
-            # no re-encoding). Clip paths are safe numeric names.
+            # Phase 2 — concatenate all clips. 
+            # If transition_type is None, stream-copy (instant, no re-encoding).
+            # Otherwise, use xfade filter script and re-encode.
             # ----------------------------------------------------------
             ready_clips = [c for c in clips if c is not None]
-            self.after(0, lambda k=len(ready_clips): self._set_status(
-                f"Concatenating {k} clips…"
-            ))
-
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".txt", delete=False,
-                encoding="utf-8", newline="\n",
-            ) as f:
-                clips_concat_path = f.name
-                for clip in ready_clips:
-                    safe = clip.replace("\\", "/")
-                    f.write(f"file '{safe}'\n")
-
             tmp_video = output + ".tmp_video.mp4"
-            concat_cmd = [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", clips_concat_path,
-                "-c", "copy",
-                tmp_video,
-            ]
-            self._ffmpeg_proc = subprocess.Popen(
-                concat_cmd,
-                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
-            )
-            _, stderr = self._ffmpeg_proc.communicate()
-            if self._ffmpeg_proc.returncode != 0 and self._rendering:
-                raise RuntimeError(
-                    "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
+
+            if self.transition_type.get() == "None (Cut)":
+                self.after(0, lambda k=len(ready_clips): self._set_status(
+                    f"Concatenating {k} clips…"
+                ))
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".txt", delete=False,
+                    encoding="utf-8", newline="\n",
+                ) as f:
+                    clips_concat_path = f.name
+                    for clip in ready_clips:
+                        safe = clip.replace("\\", "/")
+                        f.write(f"file '{safe}'\n")
+
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    "-f", "concat", "-safe", "0", "-i", clips_concat_path,
+                    "-map", "0",
+                    "-c", "copy",
+                    tmp_video,
+                ]
+                self._ffmpeg_proc = subprocess.Popen(
+                    concat_cmd,
+                    stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+                _, stderr = self._ffmpeg_proc.communicate()
+                if self._ffmpeg_proc.returncode != 0 and self._rendering:
+                    raise RuntimeError(
+                        "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
+                    )
+            else:
+                # With transitions (Crossfade or Dip to Black)
+                trans_name = "fade" if self.transition_type.get() == "Crossfade" else "fadeblack"
+                
+                # Get list of durations for all ready clips to compute offsets
+                durs = []
+                if title_image:
+                    durs.append(title_dur)
+                for p in files:
+                    if Path(p).suffix.lower() in IMAGE_EXTS:
+                        dur_val = photo_dur
+                        if self.sync_to_beat.get() and self.music_files:
+                            beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
+                            multiples = round(dur_val / beat_len)
+                            dur_val = max(1, multiples) * beat_len
+                        durs.append(dur_val)
+                    else:
+                        durs.append(ffprobe_duration(p) or photo_dur)
+                
+                # Cap transition duration to at most half of the duration of the shortest clip
+                t_dur = self.transition_dur.get()
+                if durs:
+                    min_dur = min(durs)
+                    t_dur = min(t_dur, min_dur / 2.0)
+
+                self.after(0, lambda k=len(ready_clips): self._set_status(
+                    f"Concatenating {k} clips with transitions…"
+                ))
+
+                # Build filter script for transitions
+                filter_lines = []
+                last_v_label = "[0:v]"
+                last_a_label = "[0:a]"
+                current_offset = durs[0] - t_dur
+                for i in range(1, len(ready_clips)):
+                    next_v_label = f"[v{i-1}]"
+                    next_a_label = f"[a_temp_{i}]"
+                    
+                    filter_lines.append(
+                        f"{last_v_label}[{i}:v]xfade=transition={trans_name}:duration={t_dur:.3f}:offset={current_offset:.3f}{next_v_label};"
+                    )
+                    filter_lines.append(
+                        f"{last_a_label}[{i}:a]acrossfade=duration={t_dur:.3f}{next_a_label};"
+                    )
+                    last_v_label = next_v_label
+                    last_a_label = next_a_label
+                    current_offset = current_offset + durs[i] - t_dur
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".txt", delete=False,
+                    encoding="utf-8", newline="\n",
+                ) as sf:
+                    filter_script_path = sf.name
+                    if filter_lines:
+                        sf.write("\n".join(filter_lines))
+
+                # Build list of inputs using relative names to fit Windows command length limit
+                inputs = []
+                for i in range(len(ready_clips)):
+                    inputs.extend(["-i", f"clip_{i:05d}.mp4"])
+
+                out_v_label = f"[v{len(ready_clips)-2}]"
+                out_a_label = f"[a_temp_{len(ready_clips)-1}]"
+                
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    *inputs,
+                    "-filter_complex_script", filter_script_path.replace("\\", "/"),
+                    "-map", out_v_label,
+                    "-map", out_a_label,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "192k",
+                    tmp_video.replace("\\", "/"),
+                ]
+
+                # Run the command with progress tracking and cancellation support, using tmpdir as cwd
+                self._run_ffmpeg(
+                    concat_cmd,
+                    total_dur=total_dur,
+                    prog_start=75 if has_music else 85,
+                    prog_end=85 if has_music else 95,
+                    cwd=tmpdir
                 )
 
             self.after(0, lambda: self._prog_var.set(85 if has_music else 95))
@@ -1118,12 +1450,22 @@ class SlideshowMaker(tk.Tk):
                 audio_path, audio_tmp_to_delete = self._prepare_audio(self.music_files)
                 self.after(0, lambda: self._set_status("Mixing audio…"))
                 loop_args = ["-stream_loop", "-1"] if self.loop_music.get() else []
+                
+                # Check if we should apply ducking
+                if self.use_ducking.get() and not self.mute_videos.get():
+                    # Duck music [0:a] when video audio [1:a] has sound, then mix them
+                    filter_str = "[0:a][1:a]asidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
+                else:
+                    # Plain mix
+                    filter_str = "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
+
                 pass2 = [
                     "ffmpeg", "-y",
                     *loop_args, "-vn", "-i", audio_path,
                     "-i", tmp_video,
+                    "-filter_complex", filter_str,
                     "-map", "1:v:0",
-                    "-map", "0:a:0",
+                    "-map", "[a]",
                     "-c:v", "copy",
                     "-c:a", "aac", "-b:a", "192k",
                     "-shortest",
@@ -1139,7 +1481,7 @@ class SlideshowMaker(tk.Tk):
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-            for p in (clips_concat_path, audio_tmp_to_delete, tmp_video):
+            for p in (clips_concat_path, filter_script_path, audio_tmp_to_delete, tmp_video):
                 if p and os.path.exists(p):
                     try:
                         os.remove(p)
@@ -1194,9 +1536,11 @@ class SlideshowMaker(tk.Tk):
         total_dur: float,
         prog_start: float,
         prog_end: float,
+        cwd: str | None = None,
     ) -> None:
         self._ffmpeg_proc = subprocess.Popen(
             cmd,
+            cwd=cwd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
         )
@@ -1250,11 +1594,162 @@ class SlideshowMaker(tk.Tk):
     def _set_status(self, msg: str) -> None:
         self._status_var.set(msg)
 
+    def _on_caption_change(self, *_) -> None:
+        sel = self._listbox.curselection()
+        if not sel:
+            return
+        path = self.media_files[sel[0]]
+        self.captions[path] = self._caption_var.get()
+
+    def _estimate_bpm(self, audio_path: str) -> float:
+        try:
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", "20", "-t", "30",
+                "-i", audio_path,
+                "-ac", "1", "-ar", "8000",
+                "-f", "s16le", "-",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                stdout, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, _ = proc.communicate()
+                
+            if proc.returncode != 0 or not stdout:
+                return 120.0
+            
+            import struct
+            data = stdout
+            samples = [struct.unpack("<h", data[i:i+2])[0] for i in range(0, len(data), 2)]
+            
+            if not samples:
+                return 120.0
+                
+            window_size = 400
+            envelope = []
+            for i in range(0, len(samples), window_size):
+                chunk = samples[i:i+window_size]
+                if not chunk:
+                    break
+                energy = sum(abs(x) for x in chunk) / len(chunk)
+                envelope.append(energy)
+                
+            n = len(envelope)
+            if n < 10:
+                return 120.0
+                
+            min_lag = 6   # ~200 BPM
+            max_lag = 24  # ~50 BPM
+            
+            best_lag = 12
+            max_corr = -1.0
+            
+            mean_env = sum(envelope) / n
+            centered = [x - mean_env for x in envelope]
+            
+            for lag in range(min_lag, max_lag + 1):
+                corr = 0.0
+                count = 0
+                for i in range(n - lag):
+                    corr += centered[i] * centered[i + lag]
+                    count += 1
+                if count > 0:
+                    corr /= count
+                if corr > max_corr:
+                    max_corr = corr
+                    best_lag = lag
+            
+            beat_duration = best_lag * 0.05
+            bpm = 60.0 / beat_duration
+            
+            while bpm < 80:
+                bpm *= 2
+            while bpm > 160:
+                bpm /= 2
+                
+            return bpm
+        except Exception:
+            return 120.0
+
+    def _update_cached_bpm_async(self) -> None:
+        if not self.music_files:
+            self.cached_bpm = 120.0
+            self.after(0, self._update_estimate)
+            return
+            
+        def _run():
+            try:
+                bpm = self._estimate_bpm(self.music_files[0])
+                self.cached_bpm = bpm
+            except Exception:
+                self.cached_bpm = 120.0
+            self.after(0, self._update_estimate)
+            
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _download_ffmpeg_async(self) -> None:
+        import urllib.request
+        import zipfile
+        import shutil
+        
+        self._set_status("Downloading ffmpeg... please wait...")
+        self.update()
+        
+        local_dir = os.path.join(os.path.expanduser("~"), ".slideshow_maker_bin")
+        os.makedirs(local_dir, exist_ok=True)
+        
+        url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+        zip_path = os.path.join(local_dir, "ffmpeg.zip")
+        
+        def _run():
+            try:
+                self.after(0, lambda: self._set_status("Downloading ffmpeg static binaries (~90MB)..."))
+                urllib.request.urlretrieve(url, zip_path)
+                
+                self.after(0, lambda: self._set_status("Extracting ffmpeg..."))
+                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                    for member in zip_ref.namelist():
+                        filename = os.path.basename(member)
+                        if filename in ["ffmpeg.exe", "ffprobe.exe"]:
+                            source = zip_ref.open(member)
+                            target = open(os.path.join(local_dir, filename), "wb")
+                            with source, target:
+                                shutil.copyfileobj(source, target)
+                                
+                os.environ["PATH"] = local_dir + os.pathsep + os.environ.get("PATH", "")
+                
+                if os.path.exists(zip_path):
+                    os.remove(zip_path)
+                    
+                self.after(0, lambda: self._set_status("ffmpeg installed successfully! Ready to render."))
+                self.after(0, lambda: messagebox.showinfo("ffmpeg Installed", "ffmpeg and ffprobe have been successfully installed and configured!"))
+            except Exception as e:
+                self.after(0, lambda: self._set_status("ffmpeg installation failed."))
+                self.after(0, lambda: messagebox.showerror("Installation Failed", f"Failed to download/extract ffmpeg:\n\n{str(e)}"))
+                
+        threading.Thread(target=_run, daemon=True).start()
+
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _enable_dpi_awareness() -> None:
+    """Tell Windows this process is DPI-aware so the UI isn't bitmap-stretched
+    (blurry) on a scaled HiDPI display. Must run before any Tk window exists.
+    No-op / harmless on non-Windows platforms."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # per-monitor v2
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()     # legacy fallback
+        except (AttributeError, OSError):
+            pass
+
+
 if __name__ == "__main__":
+    _enable_dpi_awareness()
     app = SlideshowMaker()
     app.mainloop()
