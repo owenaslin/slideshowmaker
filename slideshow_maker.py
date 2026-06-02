@@ -96,6 +96,10 @@ SEL_BG    = "#4040a0"
 PREVIEW_W = 192
 PREVIEW_H = 144
 
+# Above this many clips, crossfade transitions are built with a two-level
+# chunked xfade instead of one giant filter graph (which hangs at scale).
+TRANSITION_CHUNK = 30
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1382,64 +1386,120 @@ class SlideshowMaker(tk.Tk):
                     min_dur = min(durs)
                     t_dur = min(t_dur, min_dur / 2.0)
 
-                self.after(0, lambda k=len(ready_clips): self._set_status(
-                    f"Concatenating {k} clips with transitions…"
-                ))
+                n = len(ready_clips)
+                ps = 75 if has_music else 85
+                pe = 85 if has_music else 95
 
-                # Build filter script for transitions
-                filter_lines = []
-                last_v_label = "[0:v]"
-                last_a_label = "[0:a]"
-                current_offset = durs[0] - t_dur
-                for i in range(1, len(ready_clips)):
-                    next_v_label = f"[v{i-1}]"
-                    next_a_label = f"[a_temp_{i}]"
-                    
-                    filter_lines.append(
-                        f"{last_v_label}[{i}:v]xfade=transition={trans_name}:duration={t_dur:.3f}:offset={current_offset:.3f}{next_v_label};"
+                if n <= 1:
+                    # Only one clip — nothing to crossfade; pass it through.
+                    self.after(0, lambda: self._set_status("Finalizing video…"))
+                    self._encode_xfade_segment(
+                        ["clip_00000.mp4"], durs[:1], t_dur, trans_name,
+                        tmp_video.replace("\\", "/"), tmpdir,
+                        threads=os.cpu_count() or 4,
                     )
-                    filter_lines.append(
-                        f"{last_a_label}[{i}:a]acrossfade=duration={t_dur:.3f}{next_a_label};"
-                    )
-                    last_v_label = next_v_label
-                    last_a_label = next_a_label
-                    current_offset = current_offset + durs[i] - t_dur
+                elif n <= TRANSITION_CHUNK:
+                    # Small enough for a single xfade graph (smooth progress).
+                    self.after(0, lambda k=n: self._set_status(
+                        f"Concatenating {k} clips with transitions…"
+                    ))
+                    filt, out_v, out_a = self._build_xfade_filter(n, durs, t_dur, trans_name)
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".txt", delete=False,
+                        encoding="utf-8", newline="\n",
+                    ) as sf:
+                        filter_script_path = sf.name
+                        sf.write(filt)
+                    inputs = []
+                    for i in range(n):
+                        inputs.extend(["-i", f"clip_{i:05d}.mp4"])
+                    concat_cmd = [
+                        "ffmpeg", "-y", *inputs,
+                        "-filter_complex_script", filter_script_path.replace("\\", "/"),
+                        "-map", out_v, "-map", out_a,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                        "-c:a", "aac", "-b:a", "192k",
+                        tmp_video.replace("\\", "/"),
+                    ]
+                    self._run_ffmpeg(concat_cmd, total_dur=total_dur,
+                                     prog_start=ps, prog_end=pe, cwd=tmpdir)
+                else:
+                    # Two-level crossfade for large slideshows: a single xfade
+                    # graph over hundreds of clips is impractically slow/heavy, so
+                    # crossfade within evenly-sized chunks (in parallel), then
+                    # crossfade the chunk-segments together. Every boundary stays
+                    # a crossfade and no graph is deeper than ~chunk size.
+                    J = (n + TRANSITION_CHUNK - 1) // TRANSITION_CHUNK
+                    base, rem = divmod(n, J)
+                    sizes = [base + 1] * rem + [base] * (J - rem)
+                    bounds, start = [], 0
+                    for s in sizes:
+                        bounds.append((start, start + s))
+                        start += s
 
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".txt", delete=False,
-                    encoding="utf-8", newline="\n",
-                ) as sf:
-                    filter_script_path = sf.name
-                    if filter_lines:
-                        sf.write("\n".join(filter_lines))
+                    seg_files = [f"seg_{j:03d}.mp4" for j in range(J)]
+                    seg_durs = [sum(durs[a:b]) - (b - a - 1) * t_dur for (a, b) in bounds]
 
-                # Build list of inputs using relative names to fit Windows command length limit
-                inputs = []
-                for i in range(len(ready_clips)):
-                    inputs.extend(["-i", f"clip_{i:05d}.mp4"])
+                    # ---- Level 1: encode each chunk-segment in parallel ----
+                    pmid = ps + 0.5 * (pe - ps)
+                    self.after(0, lambda jj=J: self._set_status(
+                        f"Building {jj} transition segments…"
+                    ))
+                    seg_done = [0]
+                    seg_lock = threading.Lock()
 
-                out_v_label = f"[v{len(ready_clips)-2}]"
-                out_a_label = f"[a_temp_{len(ready_clips)-1}]"
-                
-                concat_cmd = [
-                    "ffmpeg", "-y",
-                    *inputs,
-                    "-filter_complex_script", filter_script_path.replace("\\", "/"),
-                    "-map", out_v_label,
-                    "-map", out_a_label,
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                    "-c:a", "aac", "-b:a", "192k",
-                    tmp_video.replace("\\", "/"),
-                ]
+                    def build_segment(j: int) -> None:
+                        if not self._rendering:
+                            return
+                        a, b = bounds[j]
+                        self._encode_xfade_segment(
+                            [f"clip_{i:05d}.mp4" for i in range(a, b)],
+                            durs[a:b], t_dur, trans_name,
+                            seg_files[j], tmpdir, threads=tpt,
+                        )
+                        with seg_lock:
+                            seg_done[0] += 1
+                            c = seg_done[0]
+                        pct = ps + (c / J) * (pmid - ps)
+                        self.after(0, lambda p=pct: self._prog_var.set(p))
+                        self.after(0, lambda c=c, jj=J: self._set_status(
+                            f"Built transition segment {c}/{jj}…"
+                        ))
 
-                # Run the command with progress tracking and cancellation support, using tmpdir as cwd
-                self._run_ffmpeg(
-                    concat_cmd,
-                    total_dur=total_dur,
-                    prog_start=75 if has_music else 85,
-                    prog_end=85 if has_music else 95,
-                    cwd=tmpdir
-                )
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                        futs = [ex.submit(build_segment, j) for j in range(J)]
+                        for fut in concurrent.futures.as_completed(futs):
+                            if not self._rendering:
+                                break
+                            fut.result()
+
+                    if not self._rendering:
+                        return
+
+                    # ---- Level 2: crossfade the segments together ----
+                    self.after(0, lambda jj=J: self._set_status(
+                        f"Joining {jj} segments with transitions…"
+                    ))
+                    filt, out_v, out_a = self._build_xfade_filter(J, seg_durs, t_dur, trans_name)
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".txt", delete=False,
+                        encoding="utf-8", newline="\n",
+                    ) as sf:
+                        filter_script_path = sf.name
+                        sf.write(filt)
+                    inputs = []
+                    for seg in seg_files:
+                        inputs.extend(["-i", seg])
+                    concat_cmd = [
+                        "ffmpeg", "-y", *inputs,
+                        "-filter_complex_script", filter_script_path.replace("\\", "/"),
+                        "-map", out_v, "-map", out_a,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                        "-c:a", "aac", "-b:a", "192k",
+                        tmp_video.replace("\\", "/"),
+                    ]
+                    self._run_ffmpeg(concat_cmd, total_dur=total_dur,
+                                     prog_start=pmid, prog_end=pe, cwd=tmpdir)
 
             self.after(0, lambda: self._prog_var.set(85 if has_music else 95))
 
@@ -1571,6 +1631,80 @@ class SlideshowMaker(tk.Tk):
         if rc != 0 and self._rendering:
             tail = "".join(stderr_lines[-40:])
             raise RuntimeError(f"ffmpeg exited with code {rc}.\n\nffmpeg output:\n{tail}")
+
+    def _build_xfade_filter(self, n: int, durs: list[float], t_dur: float,
+                            trans_name: str) -> tuple[str, str, str]:
+        """Build an n-input xfade + acrossfade chain. Returns
+        (filter_text, out_video_label, out_audio_label). Input i is referenced as
+        [i:v]/[i:a]; offsets accumulate from the per-input durations."""
+        lines: list[str] = []
+        last_v, last_a = "[0:v]", "[0:a]"
+        offset = durs[0] - t_dur
+        for i in range(1, n):
+            nv, na = f"[v{i-1}]", f"[a{i-1}]"
+            lines.append(
+                f"{last_v}[{i}:v]xfade=transition={trans_name}:"
+                f"duration={t_dur:.3f}:offset={offset:.3f}{nv};"
+            )
+            lines.append(f"{last_a}[{i}:a]acrossfade=duration={t_dur:.3f}{na};")
+            last_v, last_a = nv, na
+            offset += durs[i] - t_dur
+        return "\n".join(lines), last_v, last_a
+
+    def _encode_xfade_segment(self, input_files: list[str], durs: list[float],
+                              t_dur: float, trans_name: str, out_file: str,
+                              cwd: str, threads: int) -> None:
+        """Crossfade input_files (relative to cwd) into out_file with one bounded
+        xfade graph. Runs synchronously, tracks the process for cancellation, and
+        raises RuntimeError on ffmpeg failure. A lone input is copied through."""
+        n = len(input_files)
+        script_path: str | None = None
+        if n <= 1:
+            cmd = ["ffmpeg", "-y", "-i", input_files[0], "-c", "copy", out_file]
+        else:
+            filt, out_v, out_a = self._build_xfade_filter(n, durs, t_dur, trans_name)
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False,
+                encoding="utf-8", newline="\n",
+            ) as sf:
+                script_path = sf.name
+                sf.write(filt)
+            inputs: list[str] = []
+            for f in input_files:
+                inputs.extend(["-i", f])
+            cmd = [
+                "ffmpeg", "-y", *inputs,
+                "-filter_complex_script", script_path.replace("\\", "/"),
+                "-map", out_v, "-map", out_a,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "192k",
+                "-threads", str(threads), out_file,
+            ]
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=cwd,
+                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            with self._procs_lock:
+                self._ffmpeg_procs.append(proc)
+            _, stderr = proc.communicate()
+            with self._procs_lock:
+                try:
+                    self._ffmpeg_procs.remove(proc)
+                except ValueError:
+                    pass
+            if proc.returncode != 0 and self._rendering:
+                raise RuntimeError(
+                    "Failed to build transition segment.\n\nffmpeg output:\n"
+                    + (stderr or "")[-800:]
+                )
+        finally:
+            if script_path and os.path.exists(script_path):
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
 
     def _on_render_complete(self, error: str | None) -> None:
         was_rendering = self._rendering
