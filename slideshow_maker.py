@@ -1184,13 +1184,13 @@ class SlideshowMaker(tk.Tk):
                                 f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
                                 f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
                                 f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2[composite];"
-                                f"[composite]zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}"
+                                f"[composite]zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}:fps={fps}"
                             )
                         else:
                             vf_prefix = (
                                 f"scale={rw}:{rh}:force_original_aspect_ratio=decrease,"
                                 f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                                f"zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}"
+                                f"zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}:fps={fps}"
                             )
                     else:
                         # Plain image (No Ken Burns)
@@ -1447,13 +1447,16 @@ class SlideshowMaker(tk.Tk):
                         start += s
 
                     seg_files = [f"seg_{j:03d}.mp4" for j in range(J)]
-                    seg_durs = [sum(durs[a:b]) - (b - a - 1) * t_dur for (a, b) in bounds]
 
                     # ---- Level 1: encode each chunk-segment (sequentially) ----
                     # Each segment encode is opaque (no per-frame progress), so
                     # animate a 'working' bar and show a discrete N/J counter.
+                    # Probe each segment's ACTUAL duration afterward — the level-2
+                    # crossfades are placed from these offsets, and even sub-frame
+                    # drift from the computed estimate makes the seams stutter.
                     pmid = ps + 0.5 * (pe - ps)
                     cpu_threads = os.cpu_count() or 4
+                    seg_durs: list[float] = []
                     self.after(0, lambda: self._set_busy(True))
                     for j in range(J):
                         if not self._rendering:
@@ -1468,6 +1471,8 @@ class SlideshowMaker(tk.Tk):
                             durs[a:b], t_dur, trans_name,
                             seg_files[j], tmpdir, threads=cpu_threads,
                         )
+                        actual = ffprobe_duration(os.path.join(tmpdir, seg_files[j]))
+                        seg_durs.append(actual or (sum(durs[a:b]) - (b - a - 1) * t_dur))
                     self.after(0, lambda: self._set_busy(False))
 
                     if not self._rendering:
@@ -1675,7 +1680,10 @@ class SlideshowMaker(tk.Tk):
                 "ffmpeg", "-y", *inputs,
                 "-filter_complex_script", script_path.replace("\\", "/"),
                 "-map", out_v, "-map", out_a,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                # Near-lossless intermediate: these segments are re-encoded again
+                # at the level-2 join, so keep this generation visually lossless
+                # to avoid softening the final picture.
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
                 "-c:a", "aac", "-b:a", "192k",
                 "-threads", str(threads), out_file,
             ]
