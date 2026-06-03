@@ -563,8 +563,9 @@ class SlideshowMaker(tk.Tk):
         bottom.pack(fill="x", padx=10, pady=(0, 10))
 
         self._prog_var = tk.DoubleVar(value=0)
-        ttk.Progressbar(bottom, variable=self._prog_var, maximum=100,
-                        ).pack(fill="x")
+        self._progress = ttk.Progressbar(bottom, variable=self._prog_var, maximum=100)
+        self._progress.pack(fill="x")
+        self._busy = False
 
         self._status_var = tk.StringVar(value="Ready — add media files to get started.")
         tk.Label(bottom, textvariable=self._status_var,
@@ -1068,6 +1069,7 @@ class SlideshowMaker(tk.Tk):
                 self._ffmpeg_proc.terminate()
             except Exception:
                 pass
+        self._set_busy(False)
         self._set_status("Cancelled.")
         self._render_btn.config(state="normal")
         self._cancel_btn.config(state="disabled")
@@ -1334,6 +1336,7 @@ class SlideshowMaker(tk.Tk):
                 self.after(0, lambda k=len(ready_clips): self._set_status(
                     f"Concatenating {k} clips…"
                 ))
+                self.after(0, lambda: self._set_busy(True))
 
                 with tempfile.NamedTemporaryFile(
                     mode="w", suffix=".txt", delete=False,
@@ -1357,6 +1360,7 @@ class SlideshowMaker(tk.Tk):
                     text=True, encoding="utf-8", errors="replace",
                 )
                 _, stderr = self._ffmpeg_proc.communicate()
+                self.after(0, lambda: self._set_busy(False))
                 if self._ffmpeg_proc.returncode != 0 and self._rendering:
                     raise RuntimeError(
                         "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
@@ -1446,10 +1450,14 @@ class SlideshowMaker(tk.Tk):
                     seg_durs = [sum(durs[a:b]) - (b - a - 1) * t_dur for (a, b) in bounds]
 
                     # ---- Level 1: encode each chunk-segment (sequentially) ----
+                    # Each segment encode is opaque (no per-frame progress), so
+                    # animate a 'working' bar and show a discrete N/J counter.
                     pmid = ps + 0.5 * (pe - ps)
                     cpu_threads = os.cpu_count() or 4
+                    self.after(0, lambda: self._set_busy(True))
                     for j in range(J):
                         if not self._rendering:
+                            self.after(0, lambda: self._set_busy(False))
                             return
                         a, b = bounds[j]
                         self.after(0, lambda c=j + 1, jj=J: self._set_status(
@@ -1460,8 +1468,7 @@ class SlideshowMaker(tk.Tk):
                             durs[a:b], t_dur, trans_name,
                             seg_files[j], tmpdir, threads=cpu_threads,
                         )
-                        pct = ps + ((j + 1) / J) * (pmid - ps)
-                        self.after(0, lambda p=pct: self._prog_var.set(p))
+                    self.after(0, lambda: self._set_busy(False))
 
                     if not self._rendering:
                         return
@@ -1504,7 +1511,7 @@ class SlideshowMaker(tk.Tk):
                 # Check if we should apply ducking
                 if self.use_ducking.get() and not self.mute_videos.get():
                     # Duck music [0:a] when video audio [1:a] has sound, then mix them
-                    filter_str = "[0:a][1:a]asidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
+                    filter_str = "[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
                 else:
                     # Plain mix
                     filter_str = "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
@@ -1568,6 +1575,7 @@ class SlideshowMaker(tk.Tk):
                 "-vn", "-c:a", "aac", "-b:a", "192k",
                 audio_out,
             ]
+            self.after(0, lambda: self._set_busy(True))
             result = subprocess.run(cmd, capture_output=True, timeout=300)
             if result.returncode != 0:
                 raise RuntimeError(
@@ -1575,6 +1583,7 @@ class SlideshowMaker(tk.Tk):
                     + result.stderr.decode("utf-8", errors="replace")[-1000:]
                 )
         finally:
+            self.after(0, lambda: self._set_busy(False))
             if os.path.exists(alist_path):
                 os.remove(alist_path)
 
@@ -1699,6 +1708,7 @@ class SlideshowMaker(tk.Tk):
     def _on_render_complete(self, error: str | None) -> None:
         was_rendering = self._rendering
         self._rendering = False
+        self._set_busy(False)
         self._render_btn.config(state="normal")
         self._cancel_btn.config(state="disabled")
 
@@ -1717,6 +1727,23 @@ class SlideshowMaker(tk.Tk):
 
     def _set_status(self, msg: str) -> None:
         self._status_var.set(msg)
+
+    def _set_busy(self, on: bool) -> None:
+        """Toggle the progress bar between an animated 'working' marquee
+        (indeterminate — for phases with no measurable progress) and normal
+        determinate progress. Must be called on the main thread."""
+        if on == self._busy:
+            return
+        self._busy = on
+        try:
+            if on:
+                self._progress.config(mode="indeterminate")
+                self._progress.start(12)
+            else:
+                self._progress.stop()
+                self._progress.config(mode="determinate")
+        except tk.TclError:
+            pass
 
     def _on_caption_change(self, *_) -> None:
         sel = self._listbox.curselection()
