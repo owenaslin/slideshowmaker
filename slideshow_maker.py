@@ -1429,7 +1429,12 @@ class SlideshowMaker(tk.Tk):
                     # crossfade within evenly-sized chunks (in parallel), then
                     # crossfade the chunk-segments together. Every boundary stays
                     # a crossfade and no graph is deeper than ~chunk size.
-                    J = (n + TRANSITION_CHUNK - 1) // TRANSITION_CHUNK
+                    # Balance the two levels so neither xfade graph is deep:
+                    # ~sqrt(n) segments of ~sqrt(n) clips each. A deep xfade chain
+                    # buffers many decoded inputs in RAM, so we also build the
+                    # segments sequentially (not in parallel) to cap memory use —
+                    # parallel deep chains can exhaust system RAM.
+                    J = max(2, round(n ** 0.5))
                     base, rem = divmod(n, J)
                     sizes = [base + 1] * rem + [base] * (J - rem)
                     bounds, start = [], 0
@@ -1440,38 +1445,23 @@ class SlideshowMaker(tk.Tk):
                     seg_files = [f"seg_{j:03d}.mp4" for j in range(J)]
                     seg_durs = [sum(durs[a:b]) - (b - a - 1) * t_dur for (a, b) in bounds]
 
-                    # ---- Level 1: encode each chunk-segment in parallel ----
+                    # ---- Level 1: encode each chunk-segment (sequentially) ----
                     pmid = ps + 0.5 * (pe - ps)
-                    self.after(0, lambda jj=J: self._set_status(
-                        f"Building {jj} transition segments…"
-                    ))
-                    seg_done = [0]
-                    seg_lock = threading.Lock()
-
-                    def build_segment(j: int) -> None:
+                    cpu_threads = os.cpu_count() or 4
+                    for j in range(J):
                         if not self._rendering:
                             return
                         a, b = bounds[j]
+                        self.after(0, lambda c=j + 1, jj=J: self._set_status(
+                            f"Building transition segment {c}/{jj}…"
+                        ))
                         self._encode_xfade_segment(
                             [f"clip_{i:05d}.mp4" for i in range(a, b)],
                             durs[a:b], t_dur, trans_name,
-                            seg_files[j], tmpdir, threads=tpt,
+                            seg_files[j], tmpdir, threads=cpu_threads,
                         )
-                        with seg_lock:
-                            seg_done[0] += 1
-                            c = seg_done[0]
-                        pct = ps + (c / J) * (pmid - ps)
+                        pct = ps + ((j + 1) / J) * (pmid - ps)
                         self.after(0, lambda p=pct: self._prog_var.set(p))
-                        self.after(0, lambda c=c, jj=J: self._set_status(
-                            f"Built transition segment {c}/{jj}…"
-                        ))
-
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                        futs = [ex.submit(build_segment, j) for j in range(J)]
-                        for fut in concurrent.futures.as_completed(futs):
-                            if not self._rendering:
-                                break
-                            fut.result()
 
                     if not self._rendering:
                         return
