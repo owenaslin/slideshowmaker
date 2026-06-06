@@ -14,7 +14,14 @@ from pathlib import Path
 from tkinter import messagebox
 
 from .constants import RES_VALUES, IMAGE_EXTS, TRANSITION_CHUNK
-from .ffmpeg_utils import ffprobe_duration, ffprobe_has_audio
+from .ffmpeg_utils import (
+    ffprobe_duration,
+    cached_duration,
+    cached_has_audio,
+    detect_video_encoder,
+    encoder_video_args,
+    encoder_sessions,
+)
 
 
 class RenderMixin:
@@ -123,10 +130,22 @@ class RenderMixin:
         res        = RES_VALUES.get(self.resolution.get(), "1920:1080")
         has_music  = bool(self.music_files)
 
+        # Pick the video encoder once for the whole render. The smoke-test in
+        # detect_video_encoder is cached, so this is cheap on repeat renders.
+        pref_map = {"Auto": "auto", "Hardware": "hardware", "Software": "software"}
+        preferred = pref_map.get(getattr(self, "video_encoder", None) and self.video_encoder.get(), "auto")
+        self._encoder = detect_video_encoder(preferred)
+
         # Parallelism: run N ffmpeg workers simultaneously, each with T threads.
         # Target: fully occupy all logical processors without over-subscribing.
         cpu       = os.cpu_count() or 4
         workers   = max(2, cpu // 4)          # e.g. 4 workers on 16-core
+        # Hardware encoders (QSV/NVENC/AMF) only support a few concurrent
+        # sessions — extra parallel workers queue or fail rather than help. Cap
+        # the worker count to the encoder's session limit and let each worker
+        # take more CPU threads for the filter stages (zoompan/boxblur/scale),
+        # which still run on the CPU regardless of the encoder.
+        workers   = min(workers, encoder_sessions(self._encoder))
         tpt       = max(1, cpu // workers)    # threads per worker (e.g. 4)
 
         tmpdir:              str | None = None
@@ -146,7 +165,7 @@ class RenderMixin:
 
             total_dur = (title_dur if title_image else 0.0) + sum(
                 photo_dur if Path(p).suffix.lower() in IMAGE_EXTS
-                else (ffprobe_duration(p) or photo_dur)
+                else (cached_duration(p) or photo_dur)
                 for p in files
             )
 
@@ -168,7 +187,7 @@ class RenderMixin:
                             dur_val = max(1, multiples) * beat_len
                         durs.append(dur_val)
                     else:
-                        durs.append(ffprobe_duration(p) or photo_dur)
+                        durs.append(cached_duration(p) or photo_dur)
 
                 t_dur = self.transition_dur.get()
                 if durs:
@@ -267,7 +286,7 @@ class RenderMixin:
                     vf = f"{vf_prefix},fps={fps},format=yuv420p"
 
                 # Set command inputs and mapping (adding silent audio where necessary)
-                has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and ffprobe_has_audio(path)
+                has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
                 if ext in IMAGE_EXTS:
                     if self.use_ken_burns.get():
@@ -278,8 +297,8 @@ class RenderMixin:
                             "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
-                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
-                            "-preset", "ultrafast", "-crf", "23",
+                            *encoder_video_args(self._encoder, 23),
+                            "-c:a", "aac", "-b:a", "192k",
                             "-threads", str(tpt), clip,
                         ]
                     else:
@@ -290,8 +309,8 @@ class RenderMixin:
                             "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
-                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
-                            "-preset", "ultrafast", "-crf", "23",
+                            *encoder_video_args(self._encoder, 23),
+                            "-c:a", "aac", "-b:a", "192k",
                             "-threads", str(tpt), clip,
                         ]
                 else:
@@ -302,8 +321,8 @@ class RenderMixin:
                             "-i", path,
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "0:a:0",
-                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
-                            "-preset", "ultrafast", "-crf", "23",
+                            *encoder_video_args(self._encoder, 23),
+                            "-c:a", "aac", "-b:a", "192k",
                             "-threads", str(tpt), clip,
                         ]
                     else:
@@ -313,8 +332,8 @@ class RenderMixin:
                             "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
-                            "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k",
-                            "-preset", "ultrafast", "-crf", "23",
+                            *encoder_video_args(self._encoder, 23),
+                            "-c:a", "aac", "-b:a", "192k",
                             "-threads", str(tpt), clip,
                         ]
 
@@ -416,7 +435,7 @@ class RenderMixin:
                             dur_val = max(1, multiples) * beat_len
                         durs.append(dur_val)
                     else:
-                        durs.append(ffprobe_duration(p) or photo_dur)
+                        durs.append(cached_duration(p) or photo_dur)
 
                 # Cap transition duration to at most half of the duration of the shortest clip
                 t_dur = self.transition_dur.get()
@@ -455,7 +474,7 @@ class RenderMixin:
                         "ffmpeg", "-y", *inputs,
                         "-filter_complex_script", filter_script_path.replace("\\", "/"),
                         "-map", out_v, "-map", out_a,
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                        *encoder_video_args(self._encoder, 23),
                         "-c:a", "aac", "-b:a", "192k",
                         tmp_video.replace("\\", "/"),
                     ]
@@ -530,7 +549,7 @@ class RenderMixin:
                         "ffmpeg", "-y", *inputs,
                         "-filter_complex_script", filter_script_path.replace("\\", "/"),
                         "-map", out_v, "-map", out_a,
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                        *encoder_video_args(self._encoder, 23),
                         "-c:a", "aac", "-b:a", "192k",
                         tmp_video.replace("\\", "/"),
                     ]
@@ -717,7 +736,7 @@ class RenderMixin:
                 # Near-lossless intermediate: these segments are re-encoded again
                 # at the level-2 join, so keep this generation visually lossless
                 # to avoid softening the final picture.
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                *encoder_video_args(self._encoder, 18),
                 "-c:a", "aac", "-b:a", "192k",
                 "-threads", str(threads), out_file,
             ]

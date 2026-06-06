@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .constants import IMAGE_EXTS
 from .theme import TEXT, GREEN
-from .ffmpeg_utils import ffprobe_duration
+from .ffmpeg_utils import cached_duration
 
 
 class SettingsMixin:
@@ -34,7 +34,7 @@ class SettingsMixin:
         dur = max(0.5, self.photo_dur.get())
         total = sum(
             dur if Path(p).suffix.lower() in IMAGE_EXTS
-            else (ffprobe_duration(p) or dur)
+            else (cached_duration(p) or dur)
             for p in self.media_files
         )
         if self.use_title_image.get() and self.title_image_path.get():
@@ -44,7 +44,7 @@ class SettingsMixin:
             num_clips = len(self.media_files) + (1 if self.use_title_image.get() and self.title_image_path.get() else 0)
             num_trans = max(0, num_clips - 1)
             t_dur = self.transition_dur.get()
-            durs = [dur if Path(p).suffix.lower() in IMAGE_EXTS else (ffprobe_duration(p) or dur) for p in self.media_files]
+            durs = [dur if Path(p).suffix.lower() in IMAGE_EXTS else (cached_duration(p) or dur) for p in self.media_files]
             if self.use_title_image.get() and self.title_image_path.get():
                 durs.insert(0, max(0.5, self.title_image_dur.get()))
             if durs:

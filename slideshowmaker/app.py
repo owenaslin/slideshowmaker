@@ -48,6 +48,7 @@ class SlideshowMaker(
         self.photo_dur    = tk.DoubleVar(value=4.0)
         self.resolution   = tk.StringVar(value=RESOLUTIONS[0])
         self.fps          = tk.StringVar(value="30")
+        self.video_encoder = tk.StringVar(value="Auto")  # Auto | Hardware | Software
         self.loop_music   = tk.BooleanVar(value=True)
         self.mute_videos  = tk.BooleanVar(value=False)
         self.transition_type = tk.StringVar(value="Crossfade")
@@ -287,6 +288,11 @@ class SlideshowMaker(
         lbl("Frame rate:")
         ttk.Combobox(parent, textvariable=self.fps,
                      values=["24", "25", "30", "60"], state="readonly", width=8,
+                     ).pack(padx=14, anchor="w", pady=(2, 0))
+
+        lbl("Encoder:")
+        ttk.Combobox(parent, textvariable=self.video_encoder,
+                     values=["Auto", "Hardware", "Software"], state="readonly", width=12,
                      ).pack(padx=14, anchor="w", pady=(2, 0))
 
         ttk.Checkbutton(parent, text="Mute original video audio",
