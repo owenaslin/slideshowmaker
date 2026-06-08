@@ -111,6 +111,11 @@ def cached_has_audio(path: str) -> bool:
 # (mapped from the libx264 CRF the call site would have used). "sessions" hints
 # how many of these can run in parallel usefully (GPU encoders have few NVENC/
 # QSV sessions; software x264 scales with the worker pool).
+#
+# NOTE: the same numeric {q} is reused across encoders even though their quality
+# scales aren't equivalent (x264 CRF vs QSV global_quality vs NVENC cq vs AMF
+# qp). They're all roughly "lower = better" in a similar 0-51 range, so a shared
+# value is a reasonable approximation, but output quality/size will vary by GPU.
 _ENCODER_SPECS: dict[str, dict] = {
     "libx264":    {"args": ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "{q}"], "sessions": 99},
     "h264_qsv":   {"args": ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "{q}"], "sessions": 3},

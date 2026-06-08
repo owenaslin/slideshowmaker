@@ -372,13 +372,33 @@ class RenderMixin:
                             f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
                         )
 
-                # Add caption overlay if present
+                # Add caption overlay if present. The caption is written to a
+                # sidecar file in tmpdir and pulled in via drawtext=textfile,
+                # referenced by *basename* (ffmpeg runs with cwd=tmpdir below).
+                # That keeps any colon/backslash/quote out of the filtergraph,
+                # and expansion=none renders the text literally, so arbitrary
+                # user input ( % : ' " \ {} ) can't corrupt the graph. drawtext
+                # needs an explicit fontfile on Windows (no fontconfig); its
+                # path's drive colon must be escaped (\:) for the filter parser.
                 caption = self.captions.get(path, "")
-                if caption:
-                    arial_font = "C:/Windows/Fonts/arial.ttf"
-                    font_arg = f":fontfile='{arial_font}'" if os.path.exists(arial_font) else ""
-                    caption_esc = caption.replace("'", "'\\''").replace(":", "\\:")
-                    drawtext_filter = f"drawtext=text='{caption_esc}':x=(w-text_w)/2:y=h-100:fontsize=36:fontcolor=white{font_arg}:box=1:boxcolor=black@0.4:boxborderw=10"
+                font_file = next(
+                    (f for f in (
+                        "C:/Windows/Fonts/arial.ttf",
+                        "C:/Windows/Fonts/segoeui.ttf",
+                        "C:/Windows/Fonts/calibri.ttf",
+                    ) if os.path.exists(f)),
+                    None,
+                )
+                if caption and font_file:
+                    cap_file = os.path.join(tmpdir, f"caption_{i:05d}.txt")
+                    with open(cap_file, "w", encoding="utf-8") as cf:
+                        cf.write(caption)
+                    font_esc = font_file.replace(":", r"\:")
+                    drawtext_filter = (
+                        f"drawtext=textfile='caption_{i:05d}.txt':expansion=none:"
+                        f"fontfile='{font_esc}':fontsize=36:fontcolor=white:"
+                        f"x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.4:boxborderw=10"
+                    )
                     vf = f"{vf_prefix},{drawtext_filter},fps={fps},format=yuv420p"
                 else:
                     vf = f"{vf_prefix},fps={fps},format=yuv420p"
@@ -437,6 +457,7 @@ class RenderMixin:
 
                 proc = subprocess.Popen(
                     cmd,
+                    cwd=tmpdir,   # so drawtext can reference the caption file by basename
                     stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace",
                     creationflags=SUBPROCESS_FLAGS,
