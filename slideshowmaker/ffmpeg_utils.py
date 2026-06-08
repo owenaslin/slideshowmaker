@@ -5,11 +5,14 @@ import glob as _glob
 import subprocess
 import threading
 
+from .constants import SUBPROCESS_FLAGS
+
 
 def find_and_patch_ffmpeg_path() -> None:
     """Add ffmpeg to PATH if installed via winget but not yet on PATH."""
     try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, timeout=5)
+        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
+                       timeout=5, creationflags=SUBPROCESS_FLAGS)
         return
     except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         pass
@@ -37,6 +40,7 @@ def ffprobe_duration(path: str) -> float:
              "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
             capture_output=True, text=True, timeout=15,
+            creationflags=SUBPROCESS_FLAGS,
         )
         return float(r.stdout.strip())
     except Exception:
@@ -50,6 +54,7 @@ def ffprobe_has_audio(path: str) -> bool:
              "-show_entries", "stream=codec_type",
              "-of", "csv=p=0", path],
             capture_output=True, text=True, timeout=15,
+            creationflags=SUBPROCESS_FLAGS,
         )
         return "audio" in r.stdout
     except Exception:
@@ -128,6 +133,7 @@ def _encoder_works(name: str) -> bool:
              "-i", "color=c=black:s=128x72:d=0.2",
              "-c:v", name, "-f", "null", "-"],
             capture_output=True, timeout=20,
+            creationflags=SUBPROCESS_FLAGS,
         )
         return r.returncode == 0
     except Exception:

@@ -1,5 +1,13 @@
 """Static configuration: supported file types, resolutions, and tunables."""
 
+import subprocess as _subprocess
+import sys as _sys
+
+# Windows: the app is a windowed (no-console) build, so every ffmpeg/ffprobe
+# child process flashes a console window. Pass this as `creationflags=` to every
+# subprocess call to suppress that. Zero (a no-op flag) on non-Windows platforms.
+SUBPROCESS_FLAGS = _subprocess.CREATE_NO_WINDOW if _sys.platform == "win32" else 0
+
 IMAGE_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp",
     ".webp", ".tiff", ".tif", ".heic", ".heif",
@@ -30,6 +38,9 @@ RES_VALUES = {
 PREVIEW_W = 192
 PREVIEW_H = 144
 
-# Above this many clips, crossfade transitions are built with a two-level
-# chunked xfade instead of one giant filter graph (which hangs at scale).
-TRANSITION_CHUNK = 30
+# Max inputs in a single crossfade (xfade/acrossfade) graph. A deeper chain
+# buffers too many decoded frames at once and ffmpeg aborts with -12 "Cannot
+# allocate memory", so larger slideshows are reduced via repeated bounded
+# passes instead of one giant graph. This is the base value for 1080p; it is
+# scaled down at higher resolutions (see _do_render) where each frame is bigger.
+TRANSITION_CHUNK = 8

@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
 
-from .constants import IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS
+from .constants import IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, SUBPROCESS_FLAGS
 
 
 class MediaMixin:
@@ -65,7 +65,7 @@ class MediaMixin:
         try:
             result = subprocess.run(
                 ["ffmpeg", "-v", "error", "-i", path, "-vframes", "1", "-f", "null", "-"],
-                capture_output=True, timeout=5,
+                capture_output=True, timeout=5, creationflags=SUBPROCESS_FLAGS,
             )
             return result.returncode == 0
         except Exception:

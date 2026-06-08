@@ -13,9 +13,8 @@ import concurrent.futures
 from pathlib import Path
 from tkinter import messagebox
 
-from .constants import RES_VALUES, IMAGE_EXTS, TRANSITION_CHUNK
+from .constants import RES_VALUES, IMAGE_EXTS, SUBPROCESS_FLAGS
 from .ffmpeg_utils import (
-    ffprobe_duration,
     cached_duration,
     cached_has_audio,
     detect_video_encoder,
@@ -123,8 +122,120 @@ class RenderMixin:
             error = str(exc)
         self.after(0, lambda: self._on_render_complete(error))
 
+    def _music_total(self) -> float:
+        """Combined length of the music playlist (0.0 when there is none)."""
+        return sum(cached_duration(m) or 0.0 for m in self.music_files)
+
+    def _fit_photo_dur(
+        self, files: list[str], title_image: str | None, title_dur: float,
+    ) -> float:
+        """Per-photo duration that makes the slideshow span the music length.
+
+        Solved by bisection on the timeline (which is monotonic in the photo
+        duration), so it stays correct even when the transition length gets
+        capped at very short photo durations. Falls back to the manual
+        duration when there's nothing to fit (no music, or no still images to
+        stretch — videos have fixed lengths).
+        """
+        manual = max(0.5, self.photo_dur.get())
+        music_total = self._music_total()
+        if music_total <= 0:
+            return manual
+        # Only still photos are stretchable: the title image holds for its own
+        # title_dur and videos keep their real length, so neither responds to
+        # the fitted photo duration. With nothing to stretch, keep the manual.
+        if not any(Path(p).suffix.lower() in IMAGE_EXTS for p in files):
+            return manual
+
+        def total_at(p: float) -> float:
+            durs, t = self._clip_durations(files, title_image, title_dur, photo_dur=p)
+            num_trans = max(0, len(durs) - 1) if t > 0 else 0
+            return sum(durs) - num_trans * t
+
+        lo, hi = 0.5, 120.0
+        # Clamp to the achievable range; otherwise bisect to the target.
+        if music_total <= total_at(lo):
+            return lo
+        if music_total >= total_at(hi):
+            return hi
+        for _ in range(40):
+            mid = (lo + hi) / 2.0
+            if total_at(mid) < music_total:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
+
+    def _effective_photo_dur(
+        self, files: list[str], title_image: str | None, title_dur: float,
+    ) -> float:
+        """The photo duration the render should actually use: the fitted value
+        when 'fit to music' is on, otherwise the manual setting."""
+        if getattr(self, "fit_to_music", None) and self.fit_to_music.get():
+            return self._fit_photo_dur(files, title_image, title_dur)
+        return max(0.5, self.photo_dur.get())
+
+    def _clip_durations(
+        self, files: list[str], title_image: str | None, title_dur: float,
+        photo_dur: float | None = None,
+    ) -> tuple[list[float], float]:
+        """Per-clip encoded durations (title image first when present) and the
+        capped transition length.
+
+        durs[i] is how long clip i is *encoded*. When transitions are enabled a
+        crossfade overlap of t_dur is later trimmed off each border of every
+        clip, so a still image would only stay fully on screen for
+        ``set_duration − 2·t_dur``. To keep "5 seconds" meaning 5 seconds on
+        screen, each still image is padded here by the t_dur it loses at its
+        borders (one for the first/last clip, two for an interior clip). Videos
+        are never padded — their content can't be stretched, so they crossfade
+        the normal way.
+
+        Returns (durs, t_dur); t_dur is 0.0 when transitions are off.
+
+        photo_dur overrides the still-image hold time; when None it resolves to
+        the effective duration (fitted to music if that option is enabled).
+        """
+        if photo_dur is None:
+            photo_dur = self._effective_photo_dur(files, title_image, title_dur)
+        else:
+            photo_dur = max(0.5, photo_dur)
+        transitions = self.transition_type.get() != "None (Cut)"
+        beat_sync   = self.sync_to_beat.get() and bool(self.music_files)
+        beat_len    = 60.0 / getattr(self, "cached_bpm", 120.0)
+
+        raw:      list[float] = []
+        is_image: list[bool]  = []
+        if title_image:
+            raw.append(title_dur)
+            is_image.append(True)
+        for p in files:
+            if Path(p).suffix.lower() in IMAGE_EXTS:
+                d = photo_dur
+                if beat_sync:
+                    d = max(1, round(d / beat_len)) * beat_len
+                raw.append(d)
+                is_image.append(True)
+            else:
+                raw.append(cached_duration(p) or photo_dur)
+                is_image.append(False)
+
+        if not transitions or not raw:
+            return raw, 0.0
+
+        t_dur = min(self.transition_dur.get(), min(raw) / 2.0)
+
+        n = len(raw)
+        durs = []
+        for i in range(n):
+            if is_image[i]:
+                borders = (1 if i > 0 else 0) + (1 if i < n - 1 else 0)
+                durs.append(raw[i] + borders * t_dur)
+            else:
+                durs.append(raw[i])
+        return durs, t_dur
+
     def _do_render(self, files: list[str], title_image: str | None = None, title_dur: float = 5.0) -> None:
-        photo_dur  = max(0.5, self.photo_dur.get())
         output     = self.output_path.get()
         fps        = self.fps.get()
         res        = RES_VALUES.get(self.resolution.get(), "1920:1080")
@@ -155,45 +266,18 @@ class RenderMixin:
         audio_tmp_to_delete: str | None = None
 
         try:
-            # Build ordered list of (path, explicit_dur) for every clip.
-            # explicit_dur=None means "use photo_dur for images / video length for videos".
-            all_inputs: list[tuple[str, float | None]] = []
-            if title_image:
-                all_inputs.append((title_image, title_dur))
-            for p in files:
-                all_inputs.append((p, None))
+            # Per-clip encoded durations, shared by the encode pass (below) and
+            # the transition pass (phase 2) so they can never drift apart. durs
+            # already includes crossfade padding for still images; t_dur is the
+            # capped transition length (0.0 when transitions are off).
+            durs, t_dur = self._clip_durations(files, title_image, title_dur)
 
-            total_dur = (title_dur if title_image else 0.0) + sum(
-                photo_dur if Path(p).suffix.lower() in IMAGE_EXTS
-                else (cached_duration(p) or photo_dur)
-                for p in files
-            )
+            paths_in_order = ([title_image] if title_image else []) + list(files)
+            # (path, encoded_dur) for every clip; workers fill clips[] by index.
+            all_inputs: list[tuple[str, float]] = list(zip(paths_in_order, durs))
 
-            # If transitions are enabled, reduce total_dur accordingly
-            if self.transition_type.get() != "None (Cut)":
-                num_clips = len(all_inputs)
-                num_trans = max(0, num_clips - 1)
-
-                durs = []
-                if title_image:
-                    durs.append(title_dur)
-                for p in files:
-                    if Path(p).suffix.lower() in IMAGE_EXTS:
-                        # Use beat synced duration if checked
-                        dur_val = photo_dur
-                        if self.sync_to_beat.get() and self.music_files:
-                            beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
-                            multiples = round(dur_val / beat_len)
-                            dur_val = max(1, multiples) * beat_len
-                        durs.append(dur_val)
-                    else:
-                        durs.append(cached_duration(p) or photo_dur)
-
-                t_dur = self.transition_dur.get()
-                if durs:
-                    min_dur = min(durs)
-                    t_dur = min(t_dur, min_dur / 2.0)
-                total_dur = sum(durs) - num_trans * t_dur
+            num_trans = max(0, len(durs) - 1) if t_dur > 0 else 0
+            total_dur = sum(durs) - num_trans * t_dur
 
             # ----------------------------------------------------------
             # Phase 1 — convert each file to a numbered temp clip in
@@ -210,21 +294,35 @@ class RenderMixin:
                 f"Encoding {n} clips with {workers} parallel workers…"
             ))
 
-            def encode_clip(i: int, path: str, clip_dur: float | None) -> None:
+            def encode_clip(i: int, path: str, clip_dur: float) -> None:
                 if not self._rendering:
                     return
                 clip = os.path.join(tmpdir, f"clip_{i:05d}.mp4")
                 ext  = Path(path).suffix.lower()
                 name = Path(path).name
-                dur = clip_dur if clip_dur is not None else photo_dur
-                # Sync photo duration to music BPM if checked (skip for title image which has explicit clip_dur)
-                if ext in IMAGE_EXTS and clip_dur is None and self.sync_to_beat.get() and self.music_files:
-                    beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
-                    multiples = round(dur / beat_len)
-                    dur = max(1, multiples) * beat_len
+                # Encoded length already includes any beat-sync and crossfade
+                # padding (see _clip_durations); use it verbatim.
+                dur = clip_dur
 
                 d_frames = int(dur * float(fps))
                 rw, rh = res.split(":")
+
+                # zoompan rounds its pan position (x/y) to a whole pixel every
+                # frame. Run at the OUTPUT resolution, the tiny per-frame zoom step
+                # lands on inconsistent integer pixels and the image visibly
+                # shakes. So render Ken Burns on a much larger upscaled copy
+                # (~5760px long side) and let zoompan downscale to the target:
+                # the rounding error becomes a fraction of an output pixel, so the
+                # motion is smooth. The upscale happens once per image (zoompan
+                # then generates every frame from that one buffered frame).
+                rwi, rhi = int(rw), int(rh)
+                kb_factor = max(2, round(5760 / max(rwi, rhi)))
+                kbw, kbh  = rwi * kb_factor, rhi * kb_factor
+                kb_zp     = (
+                    f"zoompan=z='min(zoom+0.001,1.3)':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                    f"d={d_frames}:s={rw}x{rh}:fps={fps}"
+                )
 
                 # Build the video filter pipeline dynamically for this clip
                 if ext in IMAGE_EXTS:
@@ -234,16 +332,16 @@ class RenderMixin:
                         if self.use_blur_bg.get():
                             vf_prefix = (
                                 f"split[s0][s1];"
-                                f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
-                                f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                                f"[s0]scale={kbw}:{kbh}:force_original_aspect_ratio=increase,crop={kbw}:{kbh},boxblur={20 * kb_factor}[bg];"
+                                f"[s1]scale={kbw}:{kbh}:force_original_aspect_ratio=decrease[fg];"
                                 f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2[composite];"
-                                f"[composite]zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}:fps={fps}"
+                                f"[composite]{kb_zp}"
                             )
                         else:
                             vf_prefix = (
-                                f"scale={rw}:{rh}:force_original_aspect_ratio=decrease,"
-                                f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                                f"zoompan=z='min(zoom+0.001,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={d_frames}:s={rw}x{rh}:fps={fps}"
+                                f"scale={kbw}:{kbh}:force_original_aspect_ratio=decrease,"
+                                f"pad={kbw}:{kbh}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                                f"{kb_zp}"
                             )
                     else:
                         # Plain image (No Ken Burns)
@@ -341,6 +439,7 @@ class RenderMixin:
                     cmd,
                     stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace",
+                    creationflags=SUBPROCESS_FLAGS,
                 )
                 with self._procs_lock:
                     self._ffmpeg_procs.append(proc)
@@ -411,6 +510,7 @@ class RenderMixin:
                     concat_cmd,
                     stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace",
+                    creationflags=SUBPROCESS_FLAGS,
                 )
                 _, stderr = self._ffmpeg_proc.communicate()
                 self.after(0, lambda: self._set_busy(False))
@@ -419,142 +519,129 @@ class RenderMixin:
                         "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
                     )
             else:
-                # With transitions (Crossfade or Dip to Black)
+                # With transitions (Crossfade or Dip to Black).
+                #
+                # A chained xfade/acrossfade graph buffers decoded frames for the
+                # whole span it spans, so memory grows with OUTPUT duration and a
+                # long render aborts with -12 "Cannot allocate memory" — no matter
+                # how few inputs each graph has. So we never let one filtergraph
+                # span the timeline: render each transition as its own ~t_dur clip
+                # (two tiny inputs), trim each clip's interior into a "body" clip,
+                # then stitch everything with the concat *demuxer* (-c copy),
+                # which uses no filtergraph at all. Every graph touches only
+                # ~t_dur of video, so peak memory is flat for any slideshow length.
                 trans_name = "fade" if self.transition_type.get() == "Crossfade" else "fadeblack"
 
-                # Get list of durations for all ready clips to compute offsets
-                durs = []
-                if title_image:
-                    durs.append(title_dur)
-                for p in files:
-                    if Path(p).suffix.lower() in IMAGE_EXTS:
-                        dur_val = photo_dur
-                        if self.sync_to_beat.get() and self.music_files:
-                            beat_len = 60.0 / getattr(self, "cached_bpm", 120.0)
-                            multiples = round(dur_val / beat_len)
-                            dur_val = max(1, multiples) * beat_len
-                        durs.append(dur_val)
-                    else:
-                        durs.append(cached_duration(p) or photo_dur)
+                # durs / t_dur were computed once up front (and match the lengths
+                # the clips were actually encoded at). Body trimming below removes
+                # t_dur from each border, leaving still images on screen for the
+                # duration the user set.
+                idx        = [i for i in range(len(clips)) if clips[i] is not None]
+                clip_names = [f"clip_{i:05d}.mp4" for i in idx]
+                clip_durs  = [durs[i] for i in idx]
+                n          = len(clip_names)
 
-                # Cap transition duration to at most half of the duration of the shortest clip
-                t_dur = self.transition_dur.get()
-                if durs:
-                    min_dur = min(durs)
-                    t_dur = min(t_dur, min_dur / 2.0)
-
-                n = len(ready_clips)
                 ps = 75 if has_music else 85
                 pe = 85 if has_music else 95
 
-                if n <= 1:
-                    # Only one clip — nothing to crossfade; pass it through.
-                    self.after(0, lambda: self._set_status("Finalizing video…"))
-                    self._encode_xfade_segment(
-                        ["clip_00000.mp4"], durs[:1], t_dur, trans_name,
-                        tmp_video.replace("\\", "/"), tmpdir,
-                        threads=os.cpu_count() or 4,
-                    )
-                elif n <= TRANSITION_CHUNK:
-                    # Small enough for a single xfade graph (smooth progress).
-                    self.after(0, lambda k=n: self._set_status(
-                        f"Concatenating {k} clips with transitions…"
-                    ))
-                    filt, out_v, out_a = self._build_xfade_filter(n, durs, t_dur, trans_name)
-                    with tempfile.NamedTemporaryFile(
-                        mode="w", suffix=".txt", delete=False,
-                        encoding="utf-8", newline="\n",
-                    ) as sf:
-                        filter_script_path = sf.name
-                        sf.write(filt)
-                    inputs = []
-                    for i in range(n):
-                        inputs.extend(["-i", f"clip_{i:05d}.mp4"])
-                    concat_cmd = [
-                        "ffmpeg", "-y", *inputs,
-                        "-filter_complex_script", filter_script_path.replace("\\", "/"),
-                        "-map", out_v, "-map", out_a,
-                        *encoder_video_args(self._encoder, 23),
-                        "-c:a", "aac", "-b:a", "192k",
-                        tmp_video.replace("\\", "/"),
-                    ]
-                    self._run_ffmpeg(concat_cmd, total_dur=total_dur,
-                                     prog_start=ps, prog_end=pe, cwd=tmpdir)
-                else:
-                    # Two-level crossfade for large slideshows: a single xfade
-                    # graph over hundreds of clips is impractically slow/heavy, so
-                    # crossfade within evenly-sized chunks (in parallel), then
-                    # crossfade the chunk-segments together. Every boundary stays
-                    # a crossfade and no graph is deeper than ~chunk size.
-                    # Balance the two levels so neither xfade graph is deep:
-                    # ~sqrt(n) segments of ~sqrt(n) clips each. A deep xfade chain
-                    # buffers many decoded inputs in RAM, so we also build the
-                    # segments sequentially (not in parallel) to cap memory use —
-                    # parallel deep chains can exhaust system RAM.
-                    J = max(2, round(n ** 0.5))
-                    base, rem = divmod(n, J)
-                    sizes = [base + 1] * rem + [base] * (J - rem)
-                    bounds, start = [], 0
-                    for s in sizes:
-                        bounds.append((start, start + s))
-                        start += s
+                enc    = encoder_video_args(self._encoder, 23)
+                fps_s  = str(fps)
+                eps    = 0.5 / float(fps)        # sub-frame slack
+                jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
+                piece_order: list[str] = []                     # out_names in order
 
-                    seg_files = [f"seg_{j:03d}.mp4" for j in range(J)]
+                for i in range(n):
+                    # Body = clip interior, with the transition overlap trimmed
+                    # off whichever end(s) participate in a crossfade.
+                    start    = 0.0 if i == 0 else t_dur
+                    end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
+                    body_dur = end - start
+                    if body_dur > eps:
+                        out = f"body_{i:05d}.mp4"
+                        jobs.append((out, [
+                            "ffmpeg", "-y",
+                            "-ss", f"{start:.3f}", "-t", f"{body_dur:.3f}",
+                            "-i", clip_names[i],
+                            "-vf", f"fps={fps_s},format=yuv420p",
+                            *enc, "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                            "-threads", "2", out,
+                        ]))
+                        piece_order.append(out)
 
-                    # ---- Level 1: encode each chunk-segment (sequentially) ----
-                    # Each segment encode is opaque (no per-frame progress), so
-                    # animate a 'working' bar and show a discrete N/J counter.
-                    # Probe each segment's ACTUAL duration afterward — the level-2
-                    # crossfades are placed from these offsets, and even sub-frame
-                    # drift from the computed estimate makes the seams stutter.
-                    pmid = ps + 0.5 * (pe - ps)
-                    cpu_threads = os.cpu_count() or 4
-                    seg_durs: list[float] = []
-                    self.after(0, lambda: self._set_busy(True))
-                    for j in range(J):
-                        if not self._rendering:
-                            self.after(0, lambda: self._set_busy(False))
-                            return
-                        a, b = bounds[j]
-                        self.after(0, lambda c=j + 1, jj=J: self._set_status(
-                            f"Building transition segment {c}/{jj}…"
-                        ))
-                        self._encode_xfade_segment(
-                            [f"clip_{i:05d}.mp4" for i in range(a, b)],
-                            durs[a:b], t_dur, trans_name,
-                            seg_files[j], tmpdir, threads=cpu_threads,
-                        )
-                        actual = ffprobe_duration(os.path.join(tmpdir, seg_files[j]))
-                        seg_durs.append(actual or (sum(durs[a:b]) - (b - a - 1) * t_dur))
-                    self.after(0, lambda: self._set_busy(False))
+                    if i < n - 1:
+                        # Transition = crossfade of clip i's tail with clip i+1's
+                        # head, over only t_dur seconds (two tiny inputs).
+                        out     = f"trans_{i:05d}.mp4"
+                        a_start = max(0.0, clip_durs[i] - t_dur)
+                        jobs.append((out, [
+                            "ffmpeg", "-y",
+                            "-ss", f"{a_start:.3f}", "-t", f"{t_dur:.3f}", "-i", clip_names[i],
+                            "-ss", "0", "-t", f"{t_dur:.3f}", "-i", clip_names[i + 1],
+                            "-filter_complex",
+                            (f"[0:v][1:v]xfade=transition={trans_name}:"
+                             f"duration={t_dur:.3f}:offset=0,fps={fps_s},format=yuv420p[v];"
+                             f"[0:a][1:a]acrossfade=duration={t_dur:.3f}[a]"),
+                            "-map", "[v]", "-map", "[a]",
+                            *enc, "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                            "-threads", "2", out,
+                        ]))
+                        piece_order.append(out)
 
+                total_jobs = len(jobs)
+                self.after(0, lambda k=n: self._set_status(
+                    f"Building {k} clips with transitions…"
+                ))
+                jdone = [0]
+                jlock = threading.Lock()
+
+                def run_job(name: str, cmd: list[str]) -> None:
                     if not self._rendering:
                         return
-
-                    # ---- Level 2: crossfade the segments together ----
-                    self.after(0, lambda jj=J: self._set_status(
-                        f"Joining {jj} segments with transitions…"
+                    self._run_tracked(
+                        cmd, tmpdir,
+                        f"Failed to build transition piece '{name}'.",
+                    )
+                    with jlock:
+                        jdone[0] += 1
+                        c = jdone[0]
+                    pct = ps + (c / total_jobs) * (pe - ps)
+                    self.after(0, lambda p=pct: self._prog_var.set(p))
+                    self.after(0, lambda c=c, t=total_jobs: self._set_status(
+                        f"Building transitions… {c}/{t}"
                     ))
-                    filt, out_v, out_a = self._build_xfade_filter(J, seg_durs, t_dur, trans_name)
-                    with tempfile.NamedTemporaryFile(
-                        mode="w", suffix=".txt", delete=False,
-                        encoding="utf-8", newline="\n",
-                    ) as sf:
-                        filter_script_path = sf.name
-                        sf.write(filt)
-                    inputs = []
-                    for seg in seg_files:
-                        inputs.extend(["-i", seg])
-                    concat_cmd = [
-                        "ffmpeg", "-y", *inputs,
-                        "-filter_complex_script", filter_script_path.replace("\\", "/"),
-                        "-map", out_v, "-map", out_a,
-                        *encoder_video_args(self._encoder, 23),
-                        "-c:a", "aac", "-b:a", "192k",
-                        tmp_video.replace("\\", "/"),
-                    ]
-                    self._run_ffmpeg(concat_cmd, total_dur=total_dur,
-                                     prog_start=pmid, prog_end=pe, cwd=tmpdir)
+
+                # Pieces are independent — run them in parallel (bounded by the
+                # encoder's session limit, like the clip-encode phase).
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    futs = [ex.submit(run_job, nm, cmd) for nm, cmd in jobs]
+                    for fut in concurrent.futures.as_completed(futs):
+                        if not self._rendering:
+                            break
+                        fut.result()
+
+                if not self._rendering:
+                    return
+
+                # Stitch the pieces with the concat demuxer (stream-copy, no
+                # filtergraph). Absolute paths so resolution is independent of cwd.
+                self.after(0, lambda: self._set_status("Joining transition pieces…"))
+                self.after(0, lambda: self._set_busy(True))
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".txt", delete=False,
+                    encoding="utf-8", newline="\n",
+                ) as f:
+                    clips_concat_path = f.name
+                    for name in piece_order:
+                        safe = os.path.join(tmpdir, name).replace("\\", "/")
+                        f.write(f"file '{safe}'\n")
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    "-f", "concat", "-safe", "0", "-i", clips_concat_path,
+                    "-map", "0", "-c", "copy",
+                    tmp_video.replace("\\", "/"),
+                ]
+                self._run_tracked(concat_cmd, tmpdir, "Failed to join transition pieces.")
+                self.after(0, lambda: self._set_busy(False))
 
             self.after(0, lambda: self._prog_var.set(85 if has_music else 95))
 
@@ -566,13 +653,22 @@ class RenderMixin:
                 self.after(0, lambda: self._set_status("Mixing audio…"))
                 loop_args = ["-stream_loop", "-1"] if self.loop_music.get() else []
 
-                # Check if we should apply ducking
+                # amix notes:
+                #  - duration=longest (not first): every clip carries an audio
+                #    track, so [1:a] spans the whole video. "longest" keeps the
+                #    output as long as the video; the music ends (or loops) and
+                #    video audio fills any remainder. With duration=first the
+                #    output would be cut to the music length, truncating the
+                #    slideshow whenever the music is shorter and looping is off.
+                #  - normalize=0: amix's default normalize halves every input by
+                #    the input count, so music would play at 50% over the silent
+                #    image-clip track. Disable it so music stays at full volume.
                 if self.use_ducking.get() and not self.mute_videos.get():
                     # Duck music [0:a] when video audio [1:a] has sound, then mix them
-                    filter_str = "[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
+                    filter_str = "[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[a]"
                 else:
                     # Plain mix
-                    filter_str = "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]"
+                    filter_str = "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[a]"
 
                 pass2 = [
                     "ffmpeg", "-y",
@@ -615,26 +711,40 @@ class RenderMixin:
 
         self.after(0, lambda: self._set_status("Preparing audio playlist…"))
 
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", delete=False,
-            encoding="utf-8", newline="\n",
-        ) as f:
-            alist_path = f.name
-            for path in music_files:
-                safe = path.replace("\\", "/").replace("'", "'\\''")
-                f.write(f"file '{safe}'\n")
-
         with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as _f:
             audio_out = _f.name
+
+        # Decode + resample every track to a common format, then join with the
+        # concat *filter*. The concat *demuxer* cannot reconcile tracks that have
+        # different sample rates or channel layouts (common across mp3/wav/etc.):
+        # it keeps the timeline length but emits SILENCE after the first track,
+        # so it is unsafe for a mixed playlist. The filter resamples each input
+        # to a uniform 44.1 kHz stereo fltp stream before concatenating.
+        inputs: list[str] = []
+        for path in music_files:
+            inputs.extend(["-i", path])
+        parts, labels = [], []
+        for i in range(len(music_files)):
+            parts.append(
+                f"[{i}:a]aresample=44100,"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
+            )
+            labels.append(f"[a{i}]")
+        filt = (
+            ";".join(parts) + ";" + "".join(labels)
+            + f"concat=n={len(music_files)}:v=0:a=1[a]"
+        )
         try:
             cmd = [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", alist_path,
-                "-vn", "-c:a", "aac", "-b:a", "192k",
+                "ffmpeg", "-y", *inputs,
+                "-filter_complex", filt,
+                "-map", "[a]",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
                 audio_out,
             ]
             self.after(0, lambda: self._set_busy(True))
-            result = subprocess.run(cmd, capture_output=True, timeout=300)
+            result = subprocess.run(cmd, capture_output=True, timeout=600,
+                                    creationflags=SUBPROCESS_FLAGS)
             if result.returncode != 0:
                 raise RuntimeError(
                     "Failed to concatenate audio files.\n\n"
@@ -642,8 +752,6 @@ class RenderMixin:
                 )
         finally:
             self.after(0, lambda: self._set_busy(False))
-            if os.path.exists(alist_path):
-                os.remove(alist_path)
 
         return audio_out, audio_out
 
@@ -660,6 +768,7 @@ class RenderMixin:
             cwd=cwd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
+            creationflags=SUBPROCESS_FLAGS,
         )
         stderr_lines: list[str] = []
         assert self._ffmpeg_proc.stderr is not None
@@ -689,82 +798,26 @@ class RenderMixin:
             tail = "".join(stderr_lines[-40:])
             raise RuntimeError(f"ffmpeg exited with code {rc}.\n\nffmpeg output:\n{tail}")
 
-    def _build_xfade_filter(self, n: int, durs: list[float], t_dur: float,
-                            trans_name: str) -> tuple[str, str, str]:
-        """Build an n-input xfade + acrossfade chain. Returns
-        (filter_text, out_video_label, out_audio_label). Input i is referenced as
-        [i:v]/[i:a]; offsets accumulate from the per-input durations."""
-        lines: list[str] = []
-        last_v, last_a = "[0:v]", "[0:a]"
-        offset = durs[0] - t_dur
-        for i in range(1, n):
-            nv, na = f"[v{i-1}]", f"[a{i-1}]"
-            lines.append(
-                f"{last_v}[{i}:v]xfade=transition={trans_name}:"
-                f"duration={t_dur:.3f}:offset={offset:.3f}{nv};"
-            )
-            lines.append(f"{last_a}[{i}:a]acrossfade=duration={t_dur:.3f}{na};")
-            last_v, last_a = nv, na
-            offset += durs[i] - t_dur
-        return "\n".join(lines), last_v, last_a
-
-    def _encode_xfade_segment(self, input_files: list[str], durs: list[float],
-                              t_dur: float, trans_name: str, out_file: str,
-                              cwd: str, threads: int) -> None:
-        """Crossfade input_files (relative to cwd) into out_file with one bounded
-        xfade graph. Runs synchronously, tracks the process for cancellation, and
-        raises RuntimeError on ffmpeg failure. A lone input is copied through."""
-        n = len(input_files)
-        script_path: str | None = None
-        if n <= 1:
-            cmd = ["ffmpeg", "-y", "-i", input_files[0], "-c", "copy", out_file]
-        else:
-            filt, out_v, out_a = self._build_xfade_filter(n, durs, t_dur, trans_name)
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".txt", delete=False,
-                encoding="utf-8", newline="\n",
-            ) as sf:
-                script_path = sf.name
-                sf.write(filt)
-            inputs: list[str] = []
-            for f in input_files:
-                inputs.extend(["-i", f])
-            cmd = [
-                "ffmpeg", "-y", *inputs,
-                "-filter_complex_script", script_path.replace("\\", "/"),
-                "-map", out_v, "-map", out_a,
-                # Near-lossless intermediate: these segments are re-encoded again
-                # at the level-2 join, so keep this generation visually lossless
-                # to avoid softening the final picture.
-                *encoder_video_args(self._encoder, 18),
-                "-c:a", "aac", "-b:a", "192k",
-                "-threads", str(threads), out_file,
-            ]
-        try:
-            proc = subprocess.Popen(
-                cmd, cwd=cwd,
-                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
-            )
-            with self._procs_lock:
-                self._ffmpeg_procs.append(proc)
-            _, stderr = proc.communicate()
-            with self._procs_lock:
-                try:
-                    self._ffmpeg_procs.remove(proc)
-                except ValueError:
-                    pass
-            if proc.returncode != 0 and self._rendering:
-                raise RuntimeError(
-                    "Failed to build transition segment.\n\nffmpeg output:\n"
-                    + (stderr or "")[-800:]
-                )
-        finally:
-            if script_path and os.path.exists(script_path):
-                try:
-                    os.remove(script_path)
-                except OSError:
-                    pass
+    def _run_tracked(self, cmd: list[str], cwd: str | None, errmsg: str) -> None:
+        """Run an ffmpeg command synchronously, registering the process so it can
+        be terminated on cancel. Raises RuntimeError with `errmsg` and the stderr
+        tail on non-zero exit (while still rendering)."""
+        proc = subprocess.Popen(
+            cmd, cwd=cwd,
+            stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        with self._procs_lock:
+            self._ffmpeg_procs.append(proc)
+        _, stderr = proc.communicate()
+        with self._procs_lock:
+            try:
+                self._ffmpeg_procs.remove(proc)
+            except ValueError:
+                pass
+        if proc.returncode != 0 and self._rendering:
+            raise RuntimeError(errmsg + "\n\nffmpeg output:\n" + (stderr or "")[-800:])
 
     def _on_render_complete(self, error: str | None) -> None:
         was_rendering = self._rendering

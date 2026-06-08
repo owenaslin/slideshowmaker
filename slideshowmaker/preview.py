@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 
-from .constants import VIDEO_EXTS, PREVIEW_W, PREVIEW_H
+from .constants import VIDEO_EXTS, PREVIEW_W, PREVIEW_H, SUBPROCESS_FLAGS
 
 
 class PreviewMixin:
@@ -66,14 +66,18 @@ class PreviewMixin:
                 "-frames:v", "1",
                 "-f", "image2", tmp,
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=20)
+            result = subprocess.run(cmd, capture_output=True, timeout=20,
+                                    creationflags=SUBPROCESS_FLAGS)
 
             if result.returncode == 0 and os.path.exists(tmp):
                 # Must create PhotoImage on main thread; schedule it
+                # (_apply_preview deletes tmp when done).
                 self.after(0, lambda t=tmp, p=path: self._apply_preview(t, p))
             else:
                 self.after(0, lambda: self._preview_lbl.config(
                     image="", text="No preview\navailable"))
+                if os.path.exists(tmp):
+                    os.remove(tmp)
         except Exception:
             self.after(0, lambda: self._preview_lbl.config(
                 image="", text="No preview\navailable"))

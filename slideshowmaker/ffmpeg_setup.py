@@ -5,6 +5,8 @@ import subprocess
 import threading
 from tkinter import messagebox
 
+from .constants import SUBPROCESS_FLAGS
+
 
 class FfmpegSetupMixin:
     """Checks for ffmpeg on startup and offers to download a static build if
@@ -12,7 +14,8 @@ class FfmpegSetupMixin:
 
     def _check_ffmpeg(self) -> None:
         try:
-            subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, timeout=10)
+            subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
+                           timeout=10, creationflags=SUBPROCESS_FLAGS)
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
             if messagebox.askyesno(
                 "ffmpeg Not Found",

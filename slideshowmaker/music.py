@@ -5,7 +5,7 @@ import threading
 from tkinter import filedialog
 from pathlib import Path
 
-from .constants import AUDIO_EXTS
+from .constants import AUDIO_EXTS, SUBPROCESS_FLAGS
 
 
 class MusicMixin:
@@ -73,7 +73,8 @@ class MusicMixin:
                 "-ac", "1", "-ar", "8000",
                 "-f", "s16le", "-",
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    creationflags=SUBPROCESS_FLAGS)
             try:
                 stdout, _ = proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:

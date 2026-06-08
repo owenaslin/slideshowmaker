@@ -58,6 +58,7 @@ class SlideshowMaker(
         self.captions: dict[str, str] = {}
         self.use_ducking     = tk.BooleanVar(value=True)
         self.sync_to_beat    = tk.BooleanVar(value=False)
+        self.fit_to_music    = tk.BooleanVar(value=False)
         self.cached_bpm      = 120.0
 
         self._ffmpeg_proc:  subprocess.Popen | None = None
@@ -255,20 +256,20 @@ class SlideshowMaker(
                                      font=("Segoe UI", 11, "bold"), bg=PANEL_BG, fg=TEXT)
         self._dur_val_lbl.pack(side="right")
 
-        ttk.Scale(dur_row, from_=0.5, to=30.0, variable=self.photo_dur,
-                  orient="horizontal", command=self._on_dur_change,
-                  ).pack(side="left", fill="x", expand=True)
+        self._dur_scale = ttk.Scale(dur_row, from_=0.5, to=30.0, variable=self.photo_dur,
+                                    orient="horizontal", command=self._on_dur_change)
+        self._dur_scale.pack(side="left", fill="x", expand=True)
 
         entry_row = tk.Frame(parent, bg=PANEL_BG)
         entry_row.pack(fill="x", padx=14, pady=(4, 0))
         tk.Label(entry_row, text="Or type:", font=("Segoe UI", 8),
                  bg=PANEL_BG, fg=TEXT_DIM).pack(side="left")
-        e = tk.Entry(entry_row, textvariable=self.photo_dur, width=6,
-                     bg=BTN_BG, fg=TEXT, insertbackground=TEXT,
-                     relief="flat", font=("Segoe UI", 9))
-        e.pack(side="left", padx=4)
-        e.bind("<Return>", self._on_dur_entry)
-        e.bind("<FocusOut>", self._on_dur_entry)
+        self._dur_entry = tk.Entry(entry_row, textvariable=self.photo_dur, width=6,
+                                   bg=BTN_BG, fg=TEXT, insertbackground=TEXT,
+                                   relief="flat", font=("Segoe UI", 9))
+        self._dur_entry.pack(side="left", padx=4)
+        self._dur_entry.bind("<Return>", self._on_dur_entry)
+        self._dur_entry.bind("<FocusOut>", self._on_dur_entry)
         tk.Label(entry_row, text="seconds", font=("Segoe UI", 8),
                  bg=PANEL_BG, fg=TEXT_DIM).pack(side="left")
 
@@ -329,6 +330,7 @@ class SlideshowMaker(
 
         ttk.Checkbutton(parent, text="Include title image at start",
                         variable=self.use_title_image,
+                        command=self._update_estimate,
                         ).pack(padx=14, anchor="w", pady=(6, 0))
 
         title_pick_row = tk.Frame(parent, bg=PANEL_BG)
@@ -355,10 +357,12 @@ class SlideshowMaker(
         title_dur_row.pack(fill="x", padx=14, pady=(4, 0))
         tk.Label(title_dur_row, text="Duration:", font=("Segoe UI", 8),
                  bg=PANEL_BG, fg=TEXT_DIM).pack(side="left")
-        tk.Entry(title_dur_row, textvariable=self.title_image_dur, width=5,
-                 bg=BTN_BG, fg=TEXT, insertbackground=TEXT,
-                 relief="flat", font=("Segoe UI", 9),
-                 ).pack(side="left", padx=4)
+        title_dur_entry = tk.Entry(title_dur_row, textvariable=self.title_image_dur, width=5,
+                                   bg=BTN_BG, fg=TEXT, insertbackground=TEXT,
+                                   relief="flat", font=("Segoe UI", 9))
+        title_dur_entry.pack(side="left", padx=4)
+        title_dur_entry.bind("<Return>", self._on_title_dur_entry)
+        title_dur_entry.bind("<FocusOut>", self._on_title_dur_entry)
         tk.Label(title_dur_row, text="seconds", font=("Segoe UI", 8),
                  bg=PANEL_BG, fg=TEXT_DIM).pack(side="left")
 
@@ -398,9 +402,15 @@ class SlideshowMaker(
         ttk.Checkbutton(parent, text="Auto-duck music during videos",
                         variable=self.use_ducking).pack(padx=14, anchor="w", pady=(6, 0))
 
+        ttk.Checkbutton(parent, text="Fit photo durations to music length",
+                        variable=self.fit_to_music,
+                        command=self._on_fit_to_music_toggle,
+                        ).pack(padx=14, anchor="w", pady=(6, 0))
+
         ttk.Checkbutton(parent, text="Sync photo transitions to music beat",
                         variable=self.sync_to_beat,
-                        command=lambda: self._update_estimate()).pack(padx=14, anchor="w", pady=(6, 0))
+                        command=self._on_sync_to_beat_toggle,
+                        ).pack(padx=14, anchor="w", pady=(6, 0))
 
         # ---- Output ----
         section("Output")
