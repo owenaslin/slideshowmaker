@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-Video Slideshow Maker
-Creates a video slideshow from photos, videos, and a music playlist.
+Video Slideshow Maker — launcher shim.
+
+The application now lives in the ``slideshowmaker`` package. This thin entry
+point is kept so ``python slideshow_maker.py`` (and the PyInstaller spec) keep
+working. Run any of:
+
+    python slideshow_maker.py
+    python -m slideshowmaker
 
 Requirements:
   - Python 3.8+  (standard library only)
@@ -11,6 +17,7 @@ Requirements:
     Linux:   sudo apt install ffmpeg
 """
 
+from slideshowmaker.__main__ import main
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import subprocess
@@ -1301,5 +1308,4 @@ class SlideshowMaker(tk.Tk):
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    app = SlideshowMaker()
-    app.mainloop()
+    main()

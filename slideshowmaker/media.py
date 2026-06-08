@@ -1,0 +1,167 @@
+"""Media file list management: add/remove/reorder/validate."""
+
+import os
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+from pathlib import Path
+
+from .constants import IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, SUBPROCESS_FLAGS
+
+
+class MediaMixin:
+    """Adds, validates, and reorders the media file list. Expects the host to
+    provide self.media_files, self._listbox, self._count_lbl, self._invalid_files,
+    self._validation_stop, self._set_status, and self._update_estimate."""
+
+    def _add_files(self) -> None:
+        all_ext = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS | VIDEO_EXTS))
+        paths = filedialog.askopenfilenames(
+            title="Select Photos and Videos",
+            filetypes=[
+                ("Media files", all_ext),
+                ("Images", " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))),
+                ("Videos", " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))),
+                ("All files", "*.*"),
+            ],
+        )
+        newly_added = [p for p in paths if self._add_media_path(p)]
+        if newly_added:
+            self._refresh_list()
+            self._set_status(f"Added {len(newly_added)} file(s). Validating…")
+            self._validate_files_async(newly_added)
+
+    def _add_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Select Folder Containing Media")
+        if not folder:
+            return
+        newly_added = []
+        for f in sorted(Path(folder).iterdir()):
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS | VIDEO_EXTS:
+                if self._add_media_path(str(f)):
+                    newly_added.append(str(f))
+        if newly_added:
+            self._refresh_list()
+            self._set_status(f"Added {len(newly_added)} file(s) from folder. Validating…")
+            self._validate_files_async(newly_added)
+        else:
+            self._set_status("No supported media files found in that folder.")
+
+    def _add_media_path(self, path: str) -> bool:
+        p = Path(path)
+        if p.name.startswith("._"):
+            return False  # silently skip Apple Double metadata files
+        ext = p.suffix.lower()
+        if ext in AUDIO_EXTS:
+            return False  # silently skip audio files
+        if path not in self.media_files:
+            self.media_files.append(path)
+            return True
+        return False
+
+    def _probe_file(self, path: str) -> bool:
+        """Returns True if the file can be opened and its first frame decoded by ffmpeg."""
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", path, "-vframes", "1", "-f", "null", "-"],
+                capture_output=True, timeout=5, creationflags=SUBPROCESS_FLAGS,
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    def _validate_files_async(self, paths: list[str]) -> None:
+        """Probe each newly added file in a background thread; mark invalid ones.
+        Stops immediately if _validation_stop is set (e.g. when render begins)."""
+        self._validation_stop.clear()
+
+        def _run():
+            total = len(paths)
+            for idx, path in enumerate(paths, start=1):
+                if self._validation_stop.is_set():
+                    return  # render started (or closing); leave status as-is
+                if path not in self.media_files:
+                    continue  # was removed before we got to it
+                if not self._probe_file(path):
+                    self._invalid_files.add(path)
+                    self.after(0, self._refresh_list)
+                self.after(0, lambda c=idx, t=total: self._set_status(
+                    f"Validating media… {c}/{t}"))
+            if not self._validation_stop.is_set():
+                n   = len(self.media_files)
+                inv = sum(1 for p in self.media_files if p in self._invalid_files)
+                if inv:
+                    msg = f"Ready — {n} file(s) added, {inv} invalid (will be skipped)."
+                else:
+                    msg = f"Ready — {n} file(s) added and validated."
+                self.after(0, lambda m=msg: self._set_status(m))
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _remove_selected(self) -> None:
+        for i in reversed(self._listbox.curselection()):
+            del self.media_files[i]
+        self._refresh_list()
+
+    def _clear_all(self) -> None:
+        if self.media_files and messagebox.askyesno("Clear All", "Remove all media files?"):
+            self.media_files.clear()
+            self._refresh_list()
+
+    def _move_up(self) -> None:
+        sel = list(self._listbox.curselection())
+        if not sel or sel[0] == 0:
+            return
+        for i in sel:
+            self.media_files[i - 1], self.media_files[i] = (
+                self.media_files[i], self.media_files[i - 1])
+        self._refresh_list()
+        for i in sel:
+            self._listbox.selection_set(i - 1)
+
+    def _move_down(self) -> None:
+        sel = list(self._listbox.curselection())
+        if not sel or sel[-1] >= len(self.media_files) - 1:
+            return
+        for i in reversed(sel):
+            self.media_files[i], self.media_files[i + 1] = (
+                self.media_files[i + 1], self.media_files[i])
+        self._refresh_list()
+        for i in sel:
+            self._listbox.selection_set(i + 1)
+
+    def _drag_start(self, event: tk.Event) -> None:
+        self._drag_idx = self._listbox.nearest(event.y)
+
+    def _drag_motion(self, event: tk.Event) -> None:
+        if self._drag_idx is None:
+            return
+        target = self._listbox.nearest(event.y)
+        if target != self._drag_idx:
+            self.media_files[self._drag_idx], self.media_files[target] = (
+                self.media_files[target], self.media_files[self._drag_idx])
+            self._refresh_list()
+            self._listbox.selection_set(target)
+            self._drag_idx = target
+
+    def _drag_end(self, _: tk.Event) -> None:
+        self._drag_idx = None
+
+    def _refresh_list(self) -> None:
+        self._listbox.delete(0, "end")
+        for i, path in enumerate(self.media_files):
+            p = Path(path)
+            if path in self._invalid_files:
+                self._listbox.insert("end", f"  [!]  {p.name}")
+                self._listbox.itemconfig(i, fg="#ff8844")
+            else:
+                icon = "[V]" if p.suffix.lower() in VIDEO_EXTS else "[I]"
+                self._listbox.insert("end", f"  {icon}  {p.name}")
+        n = len(self.media_files)
+        inv = sum(1 for p in self.media_files if p in self._invalid_files)
+        lbl = f"({n} file{'s' if n != 1 else ''}"
+        if inv:
+            lbl += f", {inv} invalid"
+        lbl += ")"
+        self._count_lbl.config(text=lbl)
+        self._update_estimate()
