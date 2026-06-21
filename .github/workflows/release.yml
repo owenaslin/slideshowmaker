@@ -41,6 +41,9 @@ jobs:
           --add-binary "vendor\ffmpeg\ffprobe.exe;."
           slideshow_maker.py
 
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
+
       - name: Build installer
         shell: bash
         run: |
