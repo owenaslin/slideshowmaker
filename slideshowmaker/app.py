@@ -67,7 +67,10 @@ class SlideshowMaker(
         self._rendering     = False
         self._preview_photo: tk.PhotoImage | None = None  # keep ref alive
         self._preview_job:  str | None = None             # pending after() id
-        self._drag_idx:     int | None = None
+        self._drag_idx:     int | None = None             # row under the pointer mid-drag
+        self._drag_start_y: int = 0                       # press Y, for click/drag threshold
+        self._dragging:     bool = False                  # gesture promoted to a drag yet?
+        self._drag_pending_click: int | None = None       # deferred collapse-to-one click
         self._invalid_files: set[str] = set()             # files ffprobe can't open
         self._validation_stop = threading.Event()         # set this to abort validation
 

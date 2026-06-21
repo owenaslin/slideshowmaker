@@ -22,6 +22,17 @@ from .ffmpeg_utils import (
     encoder_sessions,
 )
 
+# Intermediate clips carry PCM audio (not AAC) so the concat demuxer can join
+# them sample-accurately. AAC bakes ~20-50 ms of encoder priming/delay into the
+# start of every segment; a stream-copy concat keeps that padding, so across
+# many clips it accumulates into audible A/V drift — video sound lagging its
+# picture, music creeping off the timeline. PCM has no priming, and pinning a
+# fixed 44.1 kHz stereo layout keeps every segment's audio parameters identical,
+# which the concat demuxer requires to join without re-encoding. Audio is
+# encoded to AAC exactly once, at the final mux. The container is MKV because
+# mp4 cannot hold pcm_s16le cleanly.
+_INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
+
 
 class RenderMixin:
     """Drives the full render: validate inputs, encode clips in parallel, apply
@@ -297,7 +308,7 @@ class RenderMixin:
             def encode_clip(i: int, path: str, clip_dur: float) -> None:
                 if not self._rendering:
                     return
-                clip = os.path.join(tmpdir, f"clip_{i:05d}.mp4")
+                clip = os.path.join(tmpdir, f"clip_{i:05d}.mkv")
                 ext  = Path(path).suffix.lower()
                 name = Path(path).name
                 # Encoded length already includes any beat-sync and crossfade
@@ -416,7 +427,7 @@ class RenderMixin:
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
                             *encoder_video_args(self._encoder, 23),
-                            "-c:a", "aac", "-b:a", "192k",
+                            *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
                     else:
@@ -428,7 +439,7 @@ class RenderMixin:
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
                             *encoder_video_args(self._encoder, 23),
-                            "-c:a", "aac", "-b:a", "192k",
+                            *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
                 else:
@@ -440,7 +451,7 @@ class RenderMixin:
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "0:a:0",
                             *encoder_video_args(self._encoder, 23),
-                            "-c:a", "aac", "-b:a", "192k",
+                            *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
                     else:
@@ -451,7 +462,7 @@ class RenderMixin:
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
                             *encoder_video_args(self._encoder, 23),
-                            "-c:a", "aac", "-b:a", "192k",
+                            *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
 
@@ -503,7 +514,7 @@ class RenderMixin:
             # Otherwise, use xfade filter script and re-encode.
             # ----------------------------------------------------------
             ready_clips = [c for c in clips if c is not None]
-            tmp_video = output + ".tmp_video.mp4"
+            tmp_video = output + ".tmp_video.mkv"
 
             if self.transition_type.get() == "None (Cut)":
                 self.after(0, lambda k=len(ready_clips): self._set_status(
@@ -558,7 +569,7 @@ class RenderMixin:
                 # t_dur from each border, leaving still images on screen for the
                 # duration the user set.
                 idx        = [i for i in range(len(clips)) if clips[i] is not None]
-                clip_names = [f"clip_{i:05d}.mp4" for i in idx]
+                clip_names = [f"clip_{i:05d}.mkv" for i in idx]
                 clip_durs  = [durs[i] for i in idx]
                 n          = len(clip_names)
 
@@ -578,13 +589,13 @@ class RenderMixin:
                     end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
                     body_dur = end - start
                     if body_dur > eps:
-                        out = f"body_{i:05d}.mp4"
+                        out = f"body_{i:05d}.mkv"
                         jobs.append((out, [
                             "ffmpeg", "-y",
                             "-ss", f"{start:.3f}", "-t", f"{body_dur:.3f}",
                             "-i", clip_names[i],
                             "-vf", f"fps={fps_s},format=yuv420p",
-                            *enc, "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                            *enc, *_INTERMEDIATE_AUDIO,
                             "-threads", "2", out,
                         ]))
                         piece_order.append(out)
@@ -592,7 +603,7 @@ class RenderMixin:
                     if i < n - 1:
                         # Transition = crossfade of clip i's tail with clip i+1's
                         # head, over only t_dur seconds (two tiny inputs).
-                        out     = f"trans_{i:05d}.mp4"
+                        out     = f"trans_{i:05d}.mkv"
                         a_start = max(0.0, clip_durs[i] - t_dur)
                         jobs.append((out, [
                             "ffmpeg", "-y",
@@ -603,7 +614,7 @@ class RenderMixin:
                              f"duration={t_dur:.3f}:offset=0,fps={fps_s},format=yuv420p[v];"
                              f"[0:a][1:a]acrossfade=duration={t_dur:.3f}[a]"),
                             "-map", "[v]", "-map", "[a]",
-                            *enc, "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                            *enc, *_INTERMEDIATE_AUDIO,
                             "-threads", "2", out,
                         ]))
                         piece_order.append(out)
@@ -705,10 +716,20 @@ class RenderMixin:
                 ]
                 self._run_ffmpeg(pass2, total_dur, prog_start=85, prog_end=100)
             else:
-                if os.path.exists(output):
-                    os.remove(output)
-                os.rename(tmp_video, output)
-                tmp_video = None
+                # No music: the assembled video lives in an MKV whose audio is
+                # the gaplessly-concatenated PCM track. Mux to the final
+                # container, copying the H.264 video and encoding the now
+                # contiguous audio to AAC in a single pass (so AAC priming is
+                # added once, at the very end, where it can't accumulate).
+                self.after(0, lambda: self._set_status("Finalizing…"))
+                final_cmd = [
+                    "ffmpeg", "-y", "-i", tmp_video,
+                    "-map", "0:v:0", "-map", "0:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac", "-b:a", "192k",
+                    output,
+                ]
+                self._run_ffmpeg(final_cmd, total_dur, prog_start=95, prog_end=100)
 
         finally:
             if tmpdir:

@@ -1,6 +1,7 @@
 """ffmpeg/ffprobe discovery and lightweight media probing helpers."""
 
 import os
+import sys
 import glob as _glob
 import subprocess
 import threading
@@ -9,7 +10,24 @@ from .constants import SUBPROCESS_FLAGS
 
 
 def find_and_patch_ffmpeg_path() -> None:
-    """Add ffmpeg to PATH if installed via winget but not yet on PATH."""
+    """Make ffmpeg/ffprobe reachable on PATH.
+
+    A frozen build may ship ffmpeg.exe/ffprobe.exe alongside it; that bundled
+    copy is preferred so the app works with no system install. Otherwise we use
+    whatever is already on PATH, then fall back to common install locations.
+    """
+    # Prefer binaries bundled with a frozen build (PyInstaller onedir/onefile).
+    if getattr(sys, "frozen", False):
+        bundle_dirs = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundle_dirs.append(meipass)
+        bundle_dirs.append(os.path.dirname(sys.executable))
+        for d in bundle_dirs:
+            if os.path.exists(os.path.join(d, "ffmpeg.exe")):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                return
+
     try:
         subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
                        timeout=5, creationflags=SUBPROCESS_FLAGS)

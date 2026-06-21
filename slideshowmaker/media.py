@@ -118,6 +118,7 @@ class MediaMixin:
         self._refresh_list()
         for i in sel:
             self._listbox.selection_set(i - 1)
+        self._listbox.see(sel[0] - 1)
 
     def _move_down(self) -> None:
         sel = list(self._listbox.curselection())
@@ -129,25 +130,100 @@ class MediaMixin:
         self._refresh_list()
         for i in sel:
             self._listbox.selection_set(i + 1)
+        self._listbox.see(sel[-1] + 1)
 
-    def _drag_start(self, event: tk.Event) -> None:
-        self._drag_idx = self._listbox.nearest(event.y)
+    # ---- Drag-and-drop reordering --------------------------------------
+    # A press on a row that's part of a multi-selection keeps the whole
+    # selection so it can be dragged as a group; otherwise the default click
+    # (single-select / Ctrl-toggle / Shift-range) runs as usual. We only treat
+    # the gesture as a drag once the pointer moves past a small threshold, so a
+    # plain click still selects normally.
 
-    def _drag_motion(self, event: tk.Event) -> None:
+    def _drag_start(self, event: tk.Event) -> str | None:
+        idx = self._listbox.nearest(event.y)
+        self._drag_idx = idx if 0 <= idx < len(self.media_files) else None
+        self._drag_start_y = event.y
+        self._dragging = False
+        self._drag_pending_click = None
         if self._drag_idx is None:
-            return
+            return None
+
+        ctrl  = bool(event.state & 0x0004)
+        shift = bool(event.state & 0x0001)
+        sel = self._listbox.curselection()
+        if not ctrl and not shift and self._drag_idx in sel and len(sel) > 1:
+            # Keep the group selected; defer the collapse-to-one click until
+            # release in case this turns into a drag instead.
+            self._drag_pending_click = self._drag_idx
+            return "break"
+        return None
+
+    def _drag_motion(self, event: tk.Event) -> str | None:
+        if self._drag_idx is None:
+            return None  # press landed outside the rows; let default handle it
+        # Suppress the Listbox's default B1-Motion rubber-band selection — it
+        # would otherwise clobber the block selection we maintain while dragging.
+        if not self._dragging:
+            if abs(event.y - self._drag_start_y) < 4:
+                return "break"  # ignore jitter so a click isn't mistaken for a drag
+            self._dragging = True
+            self._drag_pending_click = None
+        self._autoscroll_list(event.y)
         target = self._listbox.nearest(event.y)
-        if target != self._drag_idx:
-            self.media_files[self._drag_idx], self.media_files[target] = (
-                self.media_files[target], self.media_files[self._drag_idx])
-            self._refresh_list()
-            self._listbox.selection_set(target)
-            self._drag_idx = target
+        if 0 <= target < len(self.media_files):
+            self._move_selection_to(target)
+        return "break"
 
     def _drag_end(self, _: tk.Event) -> None:
+        # Press-release with no drag on a multi-selected row: collapse the
+        # selection to just that row (the click we deferred in _drag_start).
+        if not self._dragging and self._drag_pending_click is not None:
+            self._listbox.selection_clear(0, "end")
+            self._listbox.selection_set(self._drag_pending_click)
+            self._listbox.activate(self._drag_pending_click)
+            self._on_list_select(None)
         self._drag_idx = None
+        self._dragging = False
+        self._drag_pending_click = None
+
+    def _autoscroll_list(self, y: int) -> None:
+        """Scroll the list while dragging near its top or bottom edge."""
+        height = self._listbox.winfo_height()
+        if y < 18:
+            self._listbox.yview_scroll(-1, "units")
+        elif y > height - 18:
+            self._listbox.yview_scroll(1, "units")
+
+    def _move_selection_to(self, target: int) -> None:
+        """Move every selected file so the block lands at `target`, keeping the
+        moved files selected. Non-contiguous selections coalesce into one block,
+        like dragging several items in a file manager."""
+        sel = sorted(self._listbox.curselection())
+        if not sel:
+            return
+        sel_set = set(sel)
+        moving = [self.media_files[i] for i in sel]
+        rest   = [f for i, f in enumerate(self.media_files) if i not in sel_set]
+        insert_at = sum(1 for i in range(target) if i not in sel_set)
+        insert_at = max(0, min(insert_at, len(rest)))
+        new_files = rest[:insert_at] + moving + rest[insert_at:]
+        if new_files == self.media_files:
+            return
+        self.media_files = new_files
+        self._refresh_list()
+        self._listbox.selection_clear(0, "end")
+        for j in range(len(moving)):
+            self._listbox.selection_set(insert_at + j)
+        self._listbox.activate(insert_at)
+        self._drag_idx = target
 
     def _refresh_list(self) -> None:
+        # Preserve the scroll position so reordering/validating doesn't snap the
+        # view back to the top.
+        try:
+            top = self._listbox.yview()[0]
+        except (tk.TclError, IndexError):
+            top = None
         self._listbox.delete(0, "end")
         for i, path in enumerate(self.media_files):
             p = Path(path)
@@ -164,4 +240,6 @@ class MediaMixin:
             lbl += f", {inv} invalid"
         lbl += ")"
         self._count_lbl.config(text=lbl)
+        if top is not None:
+            self._listbox.yview_moveto(top)
         self._update_estimate()
