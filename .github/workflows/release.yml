@@ -13,10 +13,10 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
 
@@ -27,7 +27,11 @@ jobs:
         shell: pwsh
         run: |
           $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Invoke-WebRequest -Uri $url             -OutFile ffmpeg.zip
+          Invoke-WebRequest -Uri "$url.sha256"    -OutFile ffmpeg.zip.sha256
+          $expected = (Get-Content ffmpeg.zip.sha256 -Raw).Trim().Split()[0].ToLower()
+          $actual   = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "ffmpeg SHA-256 mismatch (got $actual, expected $expected)" }
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
           $bin = "ffmpeg_tmp\ffmpeg-master-latest-win64-gpl\bin"
           New-Item -ItemType Directory -Force -Path vendor\ffmpeg | Out-Null
@@ -41,15 +45,12 @@ jobs:
           --add-binary "vendor\ffmpeg\ffprobe.exe;."
           slideshow_maker.py
 
-      - name: Install NSIS
-        run: choco install nsis --no-progress -y
-
       - name: Build installer
-        shell: bash
+        shell: pwsh
         run: |
-          TAG="${{ github.ref_name }}"
-          VER="${TAG#v}"
-          makensis "/DAPP_VERSION=$VER" installer.nsi
+          choco install nsis --no-progress -y
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DAPP_VERSION=$ver" installer.nsi
 
       - name: Create GitHub Release
         env:
