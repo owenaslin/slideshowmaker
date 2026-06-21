@@ -22,7 +22,9 @@ class ProjectMixin:
     # attribute holding the tk.Variable to read/write.
     _PROJECT_VARS = (
         "photo_dur", "resolution", "fps", "video_encoder", "video_quality",
-        "loop_music", "mute_videos", "transition_type", "transition_dur",
+        "loop_music", "fade_music_out", "fade_music_dur",
+        "crossfade_songs", "crossfade_songs_dur",
+        "mute_videos", "transition_type", "transition_dur",
         "use_blur_bg", "use_ducking", "sync_to_beat", "fit_to_music",
         "use_title_image", "title_image_path", "title_image_dur",
         "output_path",
@@ -124,3 +126,6 @@ class ProjectMixin:
         self._trans_dur_lbl.config(text=f"{self.transition_dur.get():.1f} s")
 
         self._sync_dur_controls()
+        self._sync_fade_controls()
+        self._sync_crossfade_controls()
+        self._refresh_music_count_label()

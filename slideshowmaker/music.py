@@ -59,11 +59,24 @@ class MusicMixin:
         self._music_listbox.delete(0, "end")
         for path in self.music_files:
             self._music_listbox.insert("end", f"  ♪  {Path(path).name}")
-        n = len(self.music_files)
-        self._music_count_lbl.config(
-            text=f"{n} song{'s' if n != 1 else ''}" if n else "No songs added"
-        )
+        self._refresh_music_count_label()
         self._update_cached_bpm_async()
+
+    def _refresh_music_count_label(self) -> None:
+        """Show the song count and the playlist's total running time. Uses the
+        accurate duration once it's cached, otherwise the fast container estimate
+        (so the time appears immediately and refines as durations warm)."""
+        n = len(self.music_files)
+        if not n:
+            self._music_count_lbl.config(text="No songs added")
+            return
+        songs = f"{n} song{'s' if n != 1 else ''}"
+        total = self._music_total()
+        if total > 0:
+            m, s = divmod(int(round(total)), 60)
+            self._music_count_lbl.config(text=f"{songs}  ·  {m}:{s:02d} total")
+        else:
+            self._music_count_lbl.config(text=songs)
 
     def _estimate_bpm(self, audio_path: str) -> float:
         try:
@@ -154,6 +167,7 @@ class MusicMixin:
                 except Exception:
                     pass
                 self.after(0, self._update_estimate)
+                self.after(0, self._refresh_music_count_label)
             try:
                 bpm = self._estimate_bpm(self.music_files[0])
                 self.cached_bpm = bpm

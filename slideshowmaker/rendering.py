@@ -168,21 +168,53 @@ class RenderMixin:
             error = str(exc)
         self.after(0, lambda: self._on_render_complete(error))
 
-    def _music_total(self) -> float:
-        """Combined *true* length of the music playlist (0.0 when there is none).
+    def _song_durations(self) -> list[float]:
+        """Per-track length of the playlist, in order.
 
         Uses the accurate (sample-counted) duration when it's already cached;
         otherwise falls back to the fast container estimate so the live estimate
         never blocks. The accurate value is warmed in the background when music
         changes (and synchronously before a render), so by render time fitting
         is based on the real audio length — not a VBR over-estimate."""
-        total = 0.0
+        out: list[float] = []
         for m in self.music_files:
             d = peek_audio_duration(m)
             if d is None:
                 d = cached_duration(m)
-            total += d or 0.0
-        return total
+            out.append(d or 0.0)
+        return out
+
+    def _crossfade_dur(self, durs: list[float] | None = None) -> float:
+        """Effective per-join crossfade between consecutive songs, in seconds
+        (0.0 when the option is off, or there are fewer than two songs).
+
+        Capped at 45% of the shortest track so acrossfade always has enough
+        audio on both sides of every join. The same value is used by the length
+        math here and by the actual stitch in _prepare_audio, so they agree."""
+        if not (getattr(self, "crossfade_songs", None) and self.crossfade_songs.get()):
+            return 0.0
+        if durs is None:
+            durs = self._song_durations()
+        valid = [d for d in durs if d > 0]
+        if len(valid) < 2:
+            return 0.0
+        try:
+            want = max(0.1, float(self.crossfade_songs_dur.get()))
+        except (ValueError, AttributeError):
+            want = 2.0
+        return min(want, 0.45 * min(valid))
+
+    def _music_total(self) -> float:
+        """Combined playback length of the music playlist (0.0 when empty).
+
+        When songs crossfade, each join overlaps two tracks by the crossfade
+        length, so the playlist plays for ``sum(durations) − (n−1)·crossfade``."""
+        durs = self._song_durations()
+        total = sum(durs)
+        xf = self._crossfade_dur(durs)
+        if xf > 0 and len(durs) > 1:
+            total -= (len(durs) - 1) * xf
+        return max(0.0, total)
 
     def _fit_photo_dur(
         self, files: list[str], title_image: str | None, title_dur: float,
@@ -721,12 +753,37 @@ class RenderMixin:
                 #  - normalize=0: amix's default normalize halves every input by
                 #    the input count, so music would play at 50% over the silent
                 #    image-clip track. Disable it so music stays at full volume.
+                # Optional fade-out: smooth the music's ending instead of the
+                # hard cut you get when the track stops (either because it's
+                # shorter than the slideshow, or because -shortest clips it at the
+                # video's end). Fade the final mix over the last `fade_dur`
+                # seconds of audio. When looping is off and the music is shorter
+                # than the video, the audio actually ends at the music length, so
+                # we anchor the fade there; otherwise it ends with the video.
+                fade_out = (getattr(self, "fade_music_out", None)
+                            and self.fade_music_out.get())
+                if fade_out:
+                    try:
+                        fade_dur = max(0.5, float(self.fade_music_dur.get()))
+                    except (ValueError, AttributeError):
+                        fade_dur = 3.0
+                    if self.loop_music.get():
+                        audio_end = total_dur
+                    else:
+                        audio_end = min(self._music_total() or total_dur, total_dur)
+                    fade_dur = min(fade_dur, audio_end)          # can't fade longer than there is
+                    fade_st  = max(0.0, audio_end - fade_dur)
+
+                mix_label = "[mix]" if fade_out else "[a]"
                 if self.use_ducking.get() and not self.mute_videos.get():
                     # Duck music [0:a] when video audio [1:a] has sound, then mix them
-                    filter_str = "[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; [music_ducked][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[a]"
+                    filter_str = ("[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; "
+                                  f"[music_ducked][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}")
                 else:
                     # Plain mix
-                    filter_str = "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[a]"
+                    filter_str = f"[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}"
+                if fade_out:
+                    filter_str += f"; [mix]afade=t=out:st={fade_st:.3f}:d={fade_dur:.3f}[a]"
 
                 pass2 = [
                     "ffmpeg", "-y",
@@ -782,26 +839,41 @@ class RenderMixin:
         with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as _f:
             audio_out = _f.name
 
-        # Decode + resample every track to a common format, then join with the
-        # concat *filter*. The concat *demuxer* cannot reconcile tracks that have
-        # different sample rates or channel layouts (common across mp3/wav/etc.):
-        # it keeps the timeline length but emits SILENCE after the first track,
-        # so it is unsafe for a mixed playlist. The filter resamples each input
-        # to a uniform 44.1 kHz stereo fltp stream before concatenating.
+        # Decode + resample every track to a common format, then join them. The
+        # concat *demuxer* cannot reconcile tracks that have different sample
+        # rates or channel layouts (common across mp3/wav/etc.): it keeps the
+        # timeline length but emits SILENCE after the first track, so it is unsafe
+        # for a mixed playlist. We resample each input to a uniform 44.1 kHz
+        # stereo fltp stream first, then join with a filter.
         inputs: list[str] = []
         for path in music_files:
             inputs.extend(["-i", path])
-        parts, labels = [], []
-        for i in range(len(music_files)):
-            parts.append(
-                f"[{i}:a]aresample=44100,"
-                f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
+        n = len(music_files)
+        parts = [
+            f"[{i}:a]aresample=44100,"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
+            for i in range(n)
+        ]
+
+        xf = self._crossfade_dur()
+        if xf > 0:
+            # Crossfade consecutive songs: overlap each join by xf seconds so one
+            # track fades down as the next fades up. acrossfade joins two streams
+            # at a time, so chain them: ((a0×a1)×a2)×… The result is shorter than
+            # a plain concat by (n−1)·xf, which _music_total accounts for.
+            steps = []
+            prev = "[a0]"
+            for i in range(1, n):
+                out = "[a]" if i == n - 1 else f"[x{i}]"
+                steps.append(f"{prev}[a{i}]acrossfade=d={xf:.3f}{out}")
+                prev = out
+            filt = ";".join(parts + steps)
+        else:
+            # Plain back-to-back concatenation.
+            filt = (
+                ";".join(parts) + ";" + "".join(f"[a{i}]" for i in range(n))
+                + f"concat=n={n}:v=0:a=1[a]"
             )
-            labels.append(f"[a{i}]")
-        filt = (
-            ";".join(parts) + ";" + "".join(labels)
-            + f"concat=n={len(music_files)}:v=0:a=1[a]"
-        )
         try:
             cmd = [
                 "ffmpeg", "-y", *inputs,

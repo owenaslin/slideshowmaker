@@ -62,6 +62,10 @@ class SlideshowMaker(
         self.video_encoder = tk.StringVar(value="Auto")  # Auto | Hardware | Software
         self.video_quality = tk.StringVar(value="Balanced")  # Fast | Balanced | High quality
         self.loop_music   = tk.BooleanVar(value=True)
+        self.fade_music_out = tk.BooleanVar(value=True)   # fade music at the end
+        self.fade_music_dur = tk.DoubleVar(value=3.0)     # fade length, seconds
+        self.crossfade_songs = tk.BooleanVar(value=True)  # blend between songs
+        self.crossfade_songs_dur = tk.DoubleVar(value=2.0)
         self.mute_videos  = tk.BooleanVar(value=False)
         self.transition_type = tk.StringVar(value="Crossfade")
         self.transition_dur  = tk.DoubleVar(value=1.0)
@@ -598,6 +602,38 @@ class SlideshowMaker(
         ):
             Checkbox(parent, var, text, SETTINGS_BG, command=cmd, font_size=11).pack(
                 anchor="w", pady=(0, self._px(13)))
+
+        # Fade music out at the end, with an adjustable length.
+        Checkbox(parent, self.fade_music_out, "Fade music out at the end",
+                 SETTINGS_BG, command=self._on_fade_toggle, font_size=11).pack(
+            anchor="w", pady=(0, self._px(8)))
+        self._fade_row = tk.Frame(parent, bg=SETTINGS_BG)
+        self._fade_row.pack(fill="x", padx=(self._px(28), 0), pady=(0, self._px(13)))
+        tk.Label(self._fade_row, text="Fade over", bg=SETTINGS_BG, fg=TEXT_DIM,
+                 font=theme.font(10)).pack(side="left", padx=(0, self._px(10)))
+        wrap, self._fade_entry = self._num_entry(self._fade_row, self.fade_music_dur)
+        wrap.pack(side="left")
+        self._fade_entry.bind("<Return>", self._on_fade_dur_entry)
+        self._fade_entry.bind("<FocusOut>", self._on_fade_dur_entry)
+        tk.Label(self._fade_row, text="seconds", bg=SETTINGS_BG, fg=TEXT_FAINT,
+                 font=theme.font(10)).pack(side="left", padx=self._px(10))
+        self._sync_fade_controls()
+
+        # Crossfade between consecutive songs (blends multi-song playlists).
+        Checkbox(parent, self.crossfade_songs, "Crossfade between songs",
+                 SETTINGS_BG, command=self._on_crossfade_toggle, font_size=11).pack(
+            anchor="w", pady=(0, self._px(8)))
+        self._xfade_row = tk.Frame(parent, bg=SETTINGS_BG)
+        self._xfade_row.pack(fill="x", padx=(self._px(28), 0), pady=(0, self._px(13)))
+        tk.Label(self._xfade_row, text="Blend over", bg=SETTINGS_BG, fg=TEXT_DIM,
+                 font=theme.font(10)).pack(side="left", padx=(0, self._px(10)))
+        wrap, self._xfade_entry = self._num_entry(self._xfade_row, self.crossfade_songs_dur)
+        wrap.pack(side="left")
+        self._xfade_entry.bind("<Return>", self._on_crossfade_dur_entry)
+        self._xfade_entry.bind("<FocusOut>", self._on_crossfade_dur_entry)
+        tk.Label(self._xfade_row, text="seconds", bg=SETTINGS_BG, fg=TEXT_FAINT,
+                 font=theme.font(10)).pack(side="left", padx=self._px(10))
+        self._sync_crossfade_controls()
 
         # Live readout of how long each photo ends up on screen — updates as
         # songs are added when "Fit photo durations to music length" is on.

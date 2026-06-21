@@ -37,6 +37,54 @@ class SettingsMixin:
         except (ValueError, tk.TclError):
             pass
 
+    def _on_fade_toggle(self) -> None:
+        self._sync_fade_controls()
+
+    def _on_fade_dur_entry(self, *_) -> None:
+        try:
+            val = max(0.5, min(float(self.fade_music_dur.get()), 30.0))
+            self.fade_music_dur.set(val)
+        except (ValueError, tk.TclError):
+            pass
+
+    def _sync_fade_controls(self) -> None:
+        """Grey out the fade-length entry when 'fade music out' is off."""
+        entry = getattr(self, "_fade_entry", None)
+        if entry is None:
+            return
+        try:
+            entry.configure(state="normal" if self.fade_music_out.get() else "disabled")
+        except tk.TclError:
+            pass
+
+    def _on_crossfade_toggle(self) -> None:
+        self._sync_crossfade_controls()
+        # Crossfading shortens the playlist, so the total-time readout and the
+        # fit-to-music estimate both move when this is toggled.
+        if hasattr(self, "_refresh_music_count_label"):
+            self._refresh_music_count_label()
+        self._update_estimate()
+
+    def _on_crossfade_dur_entry(self, *_) -> None:
+        try:
+            val = max(0.1, min(float(self.crossfade_songs_dur.get()), 30.0))
+            self.crossfade_songs_dur.set(val)
+        except (ValueError, tk.TclError):
+            pass
+        if hasattr(self, "_refresh_music_count_label"):
+            self._refresh_music_count_label()
+        self._update_estimate()
+
+    def _sync_crossfade_controls(self) -> None:
+        """Grey out the blend-length entry when 'crossfade between songs' is off."""
+        entry = getattr(self, "_xfade_entry", None)
+        if entry is None:
+            return
+        try:
+            entry.configure(state="normal" if self.crossfade_songs.get() else "disabled")
+        except tk.TclError:
+            pass
+
     def _on_fit_to_music_toggle(self) -> None:
         # Fitting and beat-sync both drive the photo duration, so they're
         # mutually exclusive — turning one on turns the other off.
