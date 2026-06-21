@@ -7,7 +7,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 
-from .constants import VIDEO_EXTS, PREVIEW_W, PREVIEW_H, SUBPROCESS_FLAGS
+from .constants import VIDEO_EXTS, SUBPROCESS_FLAGS
 
 
 class PreviewMixin:
@@ -15,6 +15,11 @@ class PreviewMixin:
     Expects the host to provide self._listbox, self.media_files, self._preview_lbl,
     self._preview_name, self._preview_info, self._preview_photo, self._preview_job,
     self._caption_var, and self.captions."""
+
+    def _inspect_dims(self) -> tuple[int, int]:
+        """Inspector-strip thumbnail size in device pixels (DPI-scaled)."""
+        s = getattr(self, "_scale", 1.0)
+        return int(round(68 * s)), int(round(48 * s))
 
     def _on_list_select(self, _: tk.Event) -> None:
         sel = self._listbox.curselection()
@@ -36,7 +41,7 @@ class PreviewMixin:
         self._preview_info.config(text=f"{kind}  ·  {size_str}")
 
         # Clear old thumbnail and trigger async load
-        self._preview_lbl.config(image="", text="Loading…")
+        self._preview_lbl.config(image="", text="…")
         self._preview_photo = None
 
         # Cancel any pending delayed call
@@ -55,13 +60,13 @@ class PreviewMixin:
         with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as _f:
             tmp = _f.name
         try:
+            iw, ih = self._inspect_dims()
             cmd = [
                 "ffmpeg", "-y",
                 "-i", path,
                 "-vf", (
-                    f"scale={PREVIEW_W}:{PREVIEW_H}:"
-                    "force_original_aspect_ratio=decrease,"
-                    f"pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0d0d1a"
+                    f"scale={iw}:{ih}:force_original_aspect_ratio=increase,"
+                    f"crop={iw}:{ih}"
                 ),
                 "-frames:v", "1",
                 "-f", "image2", tmp,
@@ -90,18 +95,8 @@ class PreviewMixin:
             photo = tk.PhotoImage(file=tmp_path)
             self._preview_photo = photo          # keep reference!
             self._preview_lbl.config(image=photo, text="")
-
-            # Enrich info with pixel dimensions from the PhotoImage
-            w, h = photo.width(), photo.height()
-            p = Path(source_path)
-            ext = p.suffix.lower()
-            try:
-                size_mb = os.path.getsize(source_path) / 1_048_576
-                size_str = f"{size_mb:.1f} MB"
-            except OSError:
-                size_str = ""
-            kind = "Video" if ext in VIDEO_EXTS else "Image"
-            self._preview_info.config(text=f"{kind}  ·  {w}×{h}  ·  {size_str}")
+            # Meta (kind · size) was already set in _on_list_select; the thumbnail
+            # is cropped so its pixel size isn't the source resolution.
         except Exception:
             self._preview_lbl.config(image="", text="No preview\navailable")
         finally:
@@ -110,6 +105,19 @@ class PreviewMixin:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+
+    def _reset_preview_panel(self) -> None:
+        """Return the preview pane to its empty 'nothing selected' state and
+        clear the caption box. Call only when no list row is selected, so the
+        caption var's write trace has nothing to write back to."""
+        if self._preview_job:
+            self.after_cancel(self._preview_job)
+            self._preview_job = None
+        self._preview_photo = None
+        self._preview_lbl.config(image="", text="")
+        self._preview_name.config(text="No file selected")
+        self._preview_info.config(text="")
+        self._caption_var.set("")
 
     def _on_caption_change(self, *_) -> None:
         sel = self._listbox.curselection()

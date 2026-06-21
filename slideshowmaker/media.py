@@ -3,7 +3,6 @@
 import os
 import subprocess
 import threading
-import tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
 
@@ -101,12 +100,56 @@ class MediaMixin:
     def _remove_selected(self) -> None:
         for i in reversed(self._listbox.curselection()):
             del self.media_files[i]
+        self._listbox.selection_clear(0, "end")
         self._refresh_list()
 
     def _clear_all(self) -> None:
         if self.media_files and messagebox.askyesno("Clear All", "Remove all media files?"):
             self.media_files.clear()
             self._refresh_list()
+
+    # ---- Cut / paste ----------------------------------------------------
+    # Cut lifts the selected rows out of the list and parks them on an internal
+    # clipboard; Paste drops them back in front of the current selection (or at
+    # the end when nothing is selected). Captions ride along with the files, so
+    # cutting and pasting keeps each photo's text. Bound to Ctrl+X / Ctrl+V.
+
+    def _cut_selected(self) -> None:
+        if getattr(self, "_rendering", False):
+            return  # don't edit the list out from under a running render
+        sel = sorted(self._listbox.curselection())
+        if not sel:
+            return
+        self._media_clipboard = [self.media_files[i] for i in sel]
+        for i in reversed(sel):
+            del self.media_files[i]
+        self._listbox.selection_clear(0, "end")
+        self._refresh_list()
+        n = len(self._media_clipboard)
+        self._set_status(
+            f"Cut {n} file{'s' if n != 1 else ''} — select a spot and Paste to move "
+            f"{'them' if n != 1 else 'it'}.")
+
+    def _paste_clipboard(self) -> None:
+        if getattr(self, "_rendering", False):
+            return  # don't edit the list out from under a running render
+        if not self._media_clipboard:
+            return
+        # Skip any that already came back into the list (e.g. via a load).
+        incoming = [p for p in self._media_clipboard if p not in self.media_files]
+        self._media_clipboard = []
+        if not incoming:
+            return
+        sel = self._listbox.curselection()
+        insert_at = sel[0] if sel else len(self.media_files)
+        insert_at = max(0, min(insert_at, len(self.media_files)))
+        self.media_files[insert_at:insert_at] = incoming
+        self._refresh_list()
+        self._listbox.selection_clear(0, "end")
+        for j in range(len(incoming)):
+            self._listbox.selection_set(insert_at + j)
+        self._listbox.see(insert_at)
+        self._set_status(f"Pasted {len(incoming)} file(s).")
 
     def _move_up(self) -> None:
         sel = list(self._listbox.curselection())
@@ -116,6 +159,7 @@ class MediaMixin:
             self.media_files[i - 1], self.media_files[i] = (
                 self.media_files[i], self.media_files[i - 1])
         self._refresh_list()
+        self._listbox.selection_clear(0, "end")
         for i in sel:
             self._listbox.selection_set(i - 1)
         self._listbox.see(sel[0] - 1)
@@ -128,118 +172,23 @@ class MediaMixin:
             self.media_files[i], self.media_files[i + 1] = (
                 self.media_files[i + 1], self.media_files[i])
         self._refresh_list()
+        self._listbox.selection_clear(0, "end")
         for i in sel:
             self._listbox.selection_set(i + 1)
         self._listbox.see(sel[-1] + 1)
 
-    # ---- Drag-and-drop reordering --------------------------------------
-    # A press on a row that's part of a multi-selection keeps the whole
-    # selection so it can be dragged as a group; otherwise the default click
-    # (single-select / Ctrl-toggle / Shift-range) runs as usual. We only treat
-    # the gesture as a drag once the pointer moves past a small threshold, so a
-    # plain click still selects normally.
-
-    def _drag_start(self, event: tk.Event) -> str | None:
-        idx = self._listbox.nearest(event.y)
-        self._drag_idx = idx if 0 <= idx < len(self.media_files) else None
-        self._drag_start_y = event.y
-        self._dragging = False
-        self._drag_pending_click = None
-        if self._drag_idx is None:
-            return None
-
-        ctrl  = bool(event.state & 0x0004)
-        shift = bool(event.state & 0x0001)
-        sel = self._listbox.curselection()
-        if not ctrl and not shift and self._drag_idx in sel and len(sel) > 1:
-            # Keep the group selected; defer the collapse-to-one click until
-            # release in case this turns into a drag instead.
-            self._drag_pending_click = self._drag_idx
-            return "break"
-        return None
-
-    def _drag_motion(self, event: tk.Event) -> str | None:
-        if self._drag_idx is None:
-            return None  # press landed outside the rows; let default handle it
-        # Suppress the Listbox's default B1-Motion rubber-band selection — it
-        # would otherwise clobber the block selection we maintain while dragging.
-        if not self._dragging:
-            if abs(event.y - self._drag_start_y) < 4:
-                return "break"  # ignore jitter so a click isn't mistaken for a drag
-            self._dragging = True
-            self._drag_pending_click = None
-        self._autoscroll_list(event.y)
-        target = self._listbox.nearest(event.y)
-        if 0 <= target < len(self.media_files):
-            self._move_selection_to(target)
-        return "break"
-
-    def _drag_end(self, _: tk.Event) -> None:
-        # Press-release with no drag on a multi-selected row: collapse the
-        # selection to just that row (the click we deferred in _drag_start).
-        if not self._dragging and self._drag_pending_click is not None:
-            self._listbox.selection_clear(0, "end")
-            self._listbox.selection_set(self._drag_pending_click)
-            self._listbox.activate(self._drag_pending_click)
-            self._on_list_select(None)
-        self._drag_idx = None
-        self._dragging = False
-        self._drag_pending_click = None
-
-    def _autoscroll_list(self, y: int) -> None:
-        """Scroll the list while dragging near its top or bottom edge."""
-        height = self._listbox.winfo_height()
-        if y < 18:
-            self._listbox.yview_scroll(-1, "units")
-        elif y > height - 18:
-            self._listbox.yview_scroll(1, "units")
-
-    def _move_selection_to(self, target: int) -> None:
-        """Move every selected file so the block lands at `target`, keeping the
-        moved files selected. Non-contiguous selections coalesce into one block,
-        like dragging several items in a file manager."""
-        sel = sorted(self._listbox.curselection())
-        if not sel:
-            return
-        sel_set = set(sel)
-        moving = [self.media_files[i] for i in sel]
-        rest   = [f for i, f in enumerate(self.media_files) if i not in sel_set]
-        insert_at = sum(1 for i in range(target) if i not in sel_set)
-        insert_at = max(0, min(insert_at, len(rest)))
-        new_files = rest[:insert_at] + moving + rest[insert_at:]
-        if new_files == self.media_files:
-            return
-        self.media_files = new_files
-        self._refresh_list()
-        self._listbox.selection_clear(0, "end")
-        for j in range(len(moving)):
-            self._listbox.selection_set(insert_at + j)
-        self._listbox.activate(insert_at)
-        self._drag_idx = target
+    # Drag-and-drop reordering lives in MediaView (it owns the grid/list widgets
+    # and their selection); it calls back into _refresh_list after a move.
 
     def _refresh_list(self) -> None:
-        # Preserve the scroll position so reordering/validating doesn't snap the
-        # view back to the top.
-        try:
-            top = self._listbox.yview()[0]
-        except (tk.TclError, IndexError):
-            top = None
-        self._listbox.delete(0, "end")
-        for i, path in enumerate(self.media_files):
-            p = Path(path)
-            if path in self._invalid_files:
-                self._listbox.insert("end", f"  [!]  {p.name}")
-                self._listbox.itemconfig(i, fg="#ff8844")
-            else:
-                icon = "[V]" if p.suffix.lower() in VIDEO_EXTS else "[I]"
-                self._listbox.insert("end", f"  {icon}  {p.name}")
+        """Rebuild the media browser and the count label, then refresh the
+        estimate. The MediaView preserves scroll position across the rebuild."""
+        self._media_view.refresh()
         n = len(self.media_files)
         inv = sum(1 for p in self.media_files if p in self._invalid_files)
-        lbl = f"({n} file{'s' if n != 1 else ''}"
         if inv:
-            lbl += f", {inv} invalid"
-        lbl += ")"
+            lbl = f"{n} files · {inv} invalid"
+        else:
+            lbl = f"{n} file{'s' if n != 1 else ''}"
         self._count_lbl.config(text=lbl)
-        if top is not None:
-            self._listbox.yview_moveto(top)
         self._update_estimate()
