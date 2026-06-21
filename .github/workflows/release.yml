@@ -41,19 +41,21 @@ jobs:
           --add-binary "vendor\ffmpeg\ffprobe.exe;."
           slideshow_maker.py
 
-      - name: Package release
-        shell: pwsh
+      - name: Build installer
+        shell: bash
         run: |
-          $tag = "${{ github.ref_name }}"
-          Compress-Archive -Path "dist\SlideshowMaker\*" `
-            -DestinationPath "SlideshowMaker-$tag-windows.zip"
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          makensis "/DAPP_VERSION=$VER" installer.nsi
 
       - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "SlideshowMaker ${{ github.ref_name }}" \
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          gh release create "$TAG" \
+            --title "SlideshowMaker $TAG" \
             --generate-notes \
-            "SlideshowMaker-${{ github.ref_name }}-windows.zip"
+            "SlideshowMaker-$VER-Setup.exe"
