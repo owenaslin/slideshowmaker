@@ -6,6 +6,7 @@ from tkinter import filedialog
 from pathlib import Path
 
 from .constants import AUDIO_EXTS, SUBPROCESS_FLAGS
+from .ffmpeg_utils import cached_audio_duration
 
 
 class MusicMixin:
@@ -144,6 +145,15 @@ class MusicMixin:
             return
 
         def _run():
+            # Warm the accurate (sample-counted) durations so the fit-to-music
+            # estimate reflects the true song length instead of a VBR estimate.
+            # Refresh the estimate once after each so it updates progressively.
+            for m in list(self.music_files):
+                try:
+                    cached_audio_duration(m)
+                except Exception:
+                    pass
+                self.after(0, self._update_estimate)
             try:
                 bpm = self._estimate_bpm(self.music_files[0])
                 self.cached_bpm = bpm

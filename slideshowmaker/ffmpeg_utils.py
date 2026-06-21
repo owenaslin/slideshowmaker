@@ -1,6 +1,7 @@
 """ffmpeg/ffprobe discovery and lightweight media probing helpers."""
 
 import os
+import re
 import sys
 import glob as _glob
 import subprocess
@@ -65,6 +66,33 @@ def ffprobe_duration(path: str) -> float:
         return 0.0
 
 
+def ffprobe_accurate_audio_duration(path: str) -> float:
+    """The true decoded length of a file's first audio stream, in seconds.
+
+    `format=duration` is only a container estimate: for VBR MP3s (and some other
+    formats) without an accurate Xing/Info header it is computed from the
+    bitrate and can be off by many seconds, which throws fit-to-music alignment
+    off by the same amount. Fully decoding the audio to null and reading the
+    final timestamp is exact and works on every ffmpeg build. Slower (it reads
+    the whole file), so this is reserved for music and memoized."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-i", path, "-map", "a:0", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, creationflags=SUBPROCESS_FLAGS,
+        )
+        # ffmpeg streams progress to stderr; the largest time= is the final
+        # decoded position, i.e. the real audio length.
+        best = 0.0
+        for m in re.finditer(r"time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr):
+            h, mn, s = m.groups()
+            t = int(h) * 3600 + int(mn) * 60 + float(s)
+            best = max(best, t)
+        return best
+    except Exception:
+        return 0.0
+
+
 def ffprobe_has_audio(path: str) -> bool:
     try:
         r = subprocess.run(
@@ -87,6 +115,7 @@ def ffprobe_has_audio(path: str) -> bool:
 _probe_lock = threading.Lock()
 _duration_cache: dict[str, float] = {}
 _has_audio_cache: dict[str, bool] = {}
+_audio_dur_cache: dict[str, float] = {}
 
 
 def _mtime(path: str) -> float:
@@ -116,6 +145,31 @@ def cached_has_audio(path: str) -> bool:
     with _probe_lock:
         _has_audio_cache[key] = val
     return val
+
+
+def cached_audio_duration(path: str) -> float:
+    """Accurate (sample-counted) audio length, memoized. Blocks while decoding
+    the file on the first call for a given (path, mtime); falls back to the fast
+    container estimate if sample counting fails."""
+    key = f"{path}:{_mtime(path)}"
+    with _probe_lock:
+        if key in _audio_dur_cache:
+            return _audio_dur_cache[key]
+    val = ffprobe_accurate_audio_duration(path)
+    if val <= 0:
+        val = ffprobe_duration(path)
+    with _probe_lock:
+        _audio_dur_cache[key] = val
+    return val
+
+
+def peek_audio_duration(path: str) -> float | None:
+    """The accurate audio length if already cached, else None (never blocks).
+    Lets the live estimate stay responsive while warming happens in the
+    background."""
+    key = f"{path}:{_mtime(path)}"
+    with _probe_lock:
+        return _audio_dur_cache.get(key)
 
 
 # ---------------------------------------------------------------------------

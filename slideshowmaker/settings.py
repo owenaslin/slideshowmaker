@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import filedialog
 from pathlib import Path
 
-from .constants import IMAGE_EXTS
+from .constants import IMAGE_EXTS, VIDEO_EXTS
 from .theme import TEXT, GREEN
 
 
@@ -81,12 +81,42 @@ class SettingsMixin:
             self.media_files, title_image, title_dur, photo_dur=eff)
         num_trans = max(0, len(durs) - 1) if t_dur > 0 else 0
         total = max(0.0, sum(durs) - num_trans * t_dur)
-        self._est_lbl.config(text=f"{int(total//60)}:{int(total%60):02d}")
+        est_str = f"{int(total//60)}:{int(total%60):02d}"
+        self._est_lbl.config(text=est_str)
 
         # Reflect the duration actually in effect (fitted value when fitting).
         fitting = self.fit_to_music.get() and bool(self.music_files)
         shown = eff if fitting else max(0.5, self.photo_dur.get())
         self._dur_val_lbl.config(text=f"{shown:.1f} s")
+
+        # Mirror the effective per-photo time on the Audio tab so the user can
+        # see how long each photo will hold for the playlist they've built.
+        if hasattr(self, "_music_dur_lbl"):
+            self._music_dur_lbl.config(text=f"{shown:.1f} s")
+            if not self.music_files:
+                hint = "Add songs and enable “Fit photo durations to music length” to fit automatically."
+            elif fitting:
+                hint = "Auto-fitted so the photos span your playlist length."
+            else:
+                hint = "Fixed on the Timing tab — enable “Fit photo durations to music length” to fit the playlist."
+            self._music_dur_hint.config(text=hint)
+
+        self._update_summary(est_str)
+
+    def _update_summary(self, est_str: str) -> None:
+        """Keep the Output-tab summary table in step with the current settings."""
+        if not hasattr(self, "_sum_est"):
+            return  # UI not fully built yet
+        photos = sum(1 for p in self.media_files
+                     if Path(p).suffix.lower() in IMAGE_EXTS)
+        videos = sum(1 for p in self.media_files
+                     if Path(p).suffix.lower() in VIDEO_EXTS)
+        res_short = self.resolution.get().split(" ")[0].replace("x", "×")
+        self._sum_count.config(text=f"{photos} photos · {videos} videos")
+        self._sum_res.config(text=res_short)
+        self._sum_fps.config(text=f"{self.fps.get()} fps")
+        self._sum_trans.config(text=self.transition_type.get())
+        self._sum_est.config(text=est_str)
 
     def _browse_title_image(self) -> None:
         img_ext = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
@@ -108,4 +138,4 @@ class SettingsMixin:
         )
         if path:
             self.output_path.set(path)
-            self._out_lbl.config(text=Path(path).name, fg=GREEN)
+            self._set_output_label(path)

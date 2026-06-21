@@ -17,6 +17,8 @@ from .constants import RES_VALUES, IMAGE_EXTS, SUBPROCESS_FLAGS
 from .ffmpeg_utils import (
     cached_duration,
     cached_has_audio,
+    cached_audio_duration,
+    peek_audio_duration,
     detect_video_encoder,
     encoder_video_args,
     encoder_sessions,
@@ -38,6 +40,14 @@ class RenderMixin:
     """Drives the full render: validate inputs, encode clips in parallel, apply
     transitions (single graph or two-level chunked xfade), then mix audio."""
 
+    @staticmethod
+    def _skip_name_list(paths: list[str], cap: int = 10) -> str:
+        """A bulleted, capped list of file names for skip/abort dialogs."""
+        names = "\n".join(f"  • {Path(p).name}" for p in paths[:cap])
+        if len(paths) > cap:
+            names += f"\n  … and {len(paths) - cap} more"
+        return names
+
     def _start_render(self) -> None:
         if not self.media_files:
             messagebox.showerror("Nothing to Render", "Please add at least one photo or video.")
@@ -54,9 +64,7 @@ class RenderMixin:
         files_to_render = [p for p in self.media_files if p not in self._invalid_files]
 
         if invalid:
-            names = "\n".join(f"  • {Path(p).name}" for p in invalid[:10])
-            if len(invalid) > 10:
-                names += f"\n  … and {len(invalid) - 10} more"
+            names = self._skip_name_list(invalid)
             if not files_to_render:
                 messagebox.showerror(
                     "No Valid Files",
@@ -70,6 +78,28 @@ class RenderMixin:
                 + f"\n\nProceed with the remaining {len(files_to_render)} file(s)?",
             ):
                 return
+
+        # Files that have vanished from disk since they were added: check now,
+        # on click, so the user gets immediate feedback instead of an ffmpeg
+        # failure partway through the build.
+        missing = [p for p in files_to_render if not os.path.exists(p)]
+        if missing:
+            names = self._skip_name_list(missing)
+            remaining = [p for p in files_to_render if p not in set(missing)]
+            if not remaining:
+                messagebox.showerror(
+                    "Files Not Found",
+                    f"None of the {len(missing)} media file(s) could be found on disk:\n\n{names}",
+                )
+                return
+            if not messagebox.askyesno(
+                "Missing Files Will Be Skipped",
+                f"{len(missing)} file(s) are no longer on disk and will be skipped:\n\n"
+                + names
+                + f"\n\nProceed with the remaining {len(remaining)} file(s)?",
+            ):
+                return
+            files_to_render = remaining
 
         if os.path.exists(self.output_path.get()):
             if not messagebox.askyesno(
@@ -97,6 +127,7 @@ class RenderMixin:
         self._rendering = True
         self._render_btn.config(state="disabled")
         self._cancel_btn.config(state="normal")
+        self._set_editing_enabled(False)
         self._prog_var.set(0)
         threading.Thread(
             target=self._render_thread,
@@ -124,6 +155,7 @@ class RenderMixin:
         self._set_status("Cancelled.")
         self._render_btn.config(state="normal")
         self._cancel_btn.config(state="disabled")
+        self._set_editing_enabled(True)
 
     def _render_thread(self, files: list[str], title_image: str | None, title_dur: float) -> None:
         error: str | None = None
@@ -134,8 +166,20 @@ class RenderMixin:
         self.after(0, lambda: self._on_render_complete(error))
 
     def _music_total(self) -> float:
-        """Combined length of the music playlist (0.0 when there is none)."""
-        return sum(cached_duration(m) or 0.0 for m in self.music_files)
+        """Combined *true* length of the music playlist (0.0 when there is none).
+
+        Uses the accurate (sample-counted) duration when it's already cached;
+        otherwise falls back to the fast container estimate so the live estimate
+        never blocks. The accurate value is warmed in the background when music
+        changes (and synchronously before a render), so by render time fitting
+        is based on the real audio length — not a VBR over-estimate."""
+        total = 0.0
+        for m in self.music_files:
+            d = peek_audio_duration(m)
+            if d is None:
+                d = cached_duration(m)
+            total += d or 0.0
+        return total
 
     def _fit_photo_dur(
         self, files: list[str], title_image: str | None, title_dur: float,
@@ -265,7 +309,7 @@ class RenderMixin:
         # Hardware encoders (QSV/NVENC/AMF) only support a few concurrent
         # sessions — extra parallel workers queue or fail rather than help. Cap
         # the worker count to the encoder's session limit and let each worker
-        # take more CPU threads for the filter stages (zoompan/boxblur/scale),
+        # take more CPU threads for the filter stages (scale/boxblur/overlay),
         # which still run on the CPU regardless of the encoder.
         workers   = min(workers, encoder_sessions(self._encoder))
         tpt       = max(1, cpu // workers)    # threads per worker (e.g. 4)
@@ -277,6 +321,14 @@ class RenderMixin:
         audio_tmp_to_delete: str | None = None
 
         try:
+            # Measure the real (sample-counted) length of every track now, on the
+            # render thread, so fit-to-music below is based on the true audio
+            # length rather than a VBR container estimate. Cached, so this is the
+            # one place that pays the decode cost.
+            if has_music:
+                for m in self.music_files:
+                    cached_audio_duration(m)
+
             # Per-clip encoded durations, shared by the encode pass (below) and
             # the transition pass (phase 2) so they can never drift apart. durs
             # already includes crossfade padding for still images; t_dur is the
@@ -315,59 +367,22 @@ class RenderMixin:
                 # padding (see _clip_durations); use it verbatim.
                 dur = clip_dur
 
-                d_frames = int(dur * float(fps))
                 rw, rh = res.split(":")
-
-                # zoompan rounds its pan position (x/y) to a whole pixel every
-                # frame. Run at the OUTPUT resolution, the tiny per-frame zoom step
-                # lands on inconsistent integer pixels and the image visibly
-                # shakes. So render Ken Burns on a much larger upscaled copy
-                # (~5760px long side) and let zoompan downscale to the target:
-                # the rounding error becomes a fraction of an output pixel, so the
-                # motion is smooth. The upscale happens once per image (zoompan
-                # then generates every frame from that one buffered frame).
-                rwi, rhi = int(rw), int(rh)
-                kb_factor = max(2, round(5760 / max(rwi, rhi)))
-                kbw, kbh  = rwi * kb_factor, rhi * kb_factor
-                kb_zp     = (
-                    f"zoompan=z='min(zoom+0.001,1.3)':"
-                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                    f"d={d_frames}:s={rw}x{rh}:fps={fps}"
-                )
 
                 # Build the video filter pipeline dynamically for this clip
                 if ext in IMAGE_EXTS:
-                    if self.use_ken_burns.get():
-                        # Ken Burns Zoom/Pan requires zoompan filter.
-                        # Scale/pad first to target size to maintain aspect ratio, then zoompan
-                        if self.use_blur_bg.get():
-                            vf_prefix = (
-                                f"split[s0][s1];"
-                                f"[s0]scale={kbw}:{kbh}:force_original_aspect_ratio=increase,crop={kbw}:{kbh},boxblur={20 * kb_factor}[bg];"
-                                f"[s1]scale={kbw}:{kbh}:force_original_aspect_ratio=decrease[fg];"
-                                f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2[composite];"
-                                f"[composite]{kb_zp}"
-                            )
-                        else:
-                            vf_prefix = (
-                                f"scale={kbw}:{kbh}:force_original_aspect_ratio=decrease,"
-                                f"pad={kbw}:{kbh}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                                f"{kb_zp}"
-                            )
+                    if self.use_blur_bg.get():
+                        vf_prefix = (
+                            f"split[s0][s1];"
+                            f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
+                            f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                            f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+                        )
                     else:
-                        # Plain image (No Ken Burns)
-                        if self.use_blur_bg.get():
-                            vf_prefix = (
-                                f"split[s0][s1];"
-                                f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
-                                f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
-                                f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
-                            )
-                        else:
-                            vf_prefix = (
-                                f"scale={res}:force_original_aspect_ratio=decrease,"
-                                f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
-                            )
+                        vf_prefix = (
+                            f"scale={res}:force_original_aspect_ratio=decrease,"
+                            f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
+                        )
                 else:
                     # Video clip
                     if self.use_blur_bg.get():
@@ -418,30 +433,17 @@ class RenderMixin:
                 has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
                 if ext in IMAGE_EXTS:
-                    if self.use_ken_burns.get():
-                        # For Ken Burns zoompan to function, pass a single frame input and let zoompan generate the frames
-                        cmd = [
-                            "ffmpeg", "-y",
-                            "-i", path,
-                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                            "-vf", vf,
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            *encoder_video_args(self._encoder, 23),
-                            *_INTERMEDIATE_AUDIO,
-                            "-threads", str(tpt), clip,
-                        ]
-                    else:
-                        cmd = [
-                            "ffmpeg", "-y",
-                            "-loop", "1", "-t", f"{dur:.3f}",
-                            "-i", path,
-                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                            "-vf", vf,
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            *encoder_video_args(self._encoder, 23),
-                            *_INTERMEDIATE_AUDIO,
-                            "-threads", str(tpt), clip,
-                        ]
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-loop", "1", "-t", f"{dur:.3f}",
+                        "-i", path,
+                        "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                        "-vf", vf,
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        *encoder_video_args(self._encoder, 23),
+                        *_INTERMEDIATE_AUDIO,
+                        "-threads", str(tpt), clip,
+                    ]
                 else:
                     # Video clip
                     if has_audio:
@@ -867,6 +869,7 @@ class RenderMixin:
         self._set_busy(False)
         self._render_btn.config(state="normal")
         self._cancel_btn.config(state="disabled")
+        self._set_editing_enabled(True)
 
         if error and was_rendering:
             self._set_status("Render failed.")
