@@ -179,20 +179,45 @@ def peek_audio_duration(path: str) -> float | None:
 # `preferred` mode so we pay the probe cost once per session.
 # ---------------------------------------------------------------------------
 
-# Per-encoder argument templates. {q} is substituted with the quality value
-# (mapped from the libx264 CRF the call site would have used). "sessions" hints
-# how many of these can run in parallel usefully (GPU encoders have few NVENC/
-# QSV sessions; software x264 scales with the worker pool).
+# The three user-facing quality tiers (see encoder_video_args). "Balanced" is
+# the default: noticeably better looking and smaller than the old "ultrafast"
+# baseline, for a modest speed cost.
+QUALITY_TIERS = ("Fast", "Balanced", "High quality")
+
+# Per-encoder argument templates. {preset} and {q} are substituted per quality
+# tier from the maps below. "sessions" hints how many of these can run in
+# parallel usefully (GPU encoders have few NVENC/QSV sessions; software x264
+# scales with the worker pool).
 #
-# NOTE: the same numeric {q} is reused across encoders even though their quality
-# scales aren't equivalent (x264 CRF vs QSV global_quality vs NVENC cq vs AMF
-# qp). They're all roughly "lower = better" in a similar 0-51 range, so a shared
-# value is a reasonable approximation, but output quality/size will vary by GPU.
+# Each encoder has its OWN preset names and quality scale — x264 CRF vs QSV
+# global_quality vs NVENC cq vs AMF qp aren't equivalent — so the per-tier maps
+# are tuned per encoder rather than sharing one number. All are roughly
+# "lower = better"; exact output size/quality still varies by GPU.
 _ENCODER_SPECS: dict[str, dict] = {
-    "libx264":    {"args": ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "{q}"], "sessions": 99},
-    "h264_qsv":   {"args": ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "{q}"], "sessions": 3},
-    "h264_nvenc": {"args": ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "{q}"], "sessions": 3},
-    "h264_amf":   {"args": ["-c:v", "h264_amf", "-quality", "speed", "-qp_i", "{q}", "-qp_p", "{q}"], "sessions": 3},
+    "libx264": {
+        "template": ["-c:v", "libx264", "-preset", "{preset}", "-crf", "{q}"],
+        "presets":  {"Fast": "ultrafast", "Balanced": "veryfast", "High quality": "medium"},
+        "q":        {"Fast": 23, "Balanced": 21, "High quality": 18},
+        "sessions": 99,
+    },
+    "h264_qsv": {
+        "template": ["-c:v", "h264_qsv", "-preset", "{preset}", "-global_quality", "{q}"],
+        "presets":  {"Fast": "veryfast", "Balanced": "faster", "High quality": "medium"},
+        "q":        {"Fast": 25, "Balanced": 23, "High quality": 20},
+        "sessions": 3,
+    },
+    "h264_nvenc": {
+        "template": ["-c:v", "h264_nvenc", "-preset", "{preset}", "-cq", "{q}"],
+        "presets":  {"Fast": "p1", "Balanced": "p4", "High quality": "p6"},
+        "q":        {"Fast": 25, "Balanced": 23, "High quality": 20},
+        "sessions": 3,
+    },
+    "h264_amf": {
+        "template": ["-c:v", "h264_amf", "-quality", "{preset}", "-qp_i", "{q}", "-qp_p", "{q}"],
+        "presets":  {"Fast": "speed", "Balanced": "balanced", "High quality": "quality"},
+        "q":        {"Fast": 25, "Balanced": 23, "High quality": 20},
+        "sessions": 3,
+    },
 }
 
 # Hardware candidates tried in order for "auto"/"hardware".
@@ -241,11 +266,16 @@ def detect_video_encoder(preferred: str = "auto") -> str:
     return chosen
 
 
-def encoder_video_args(encoder: str, q: int) -> list[str]:
-    """Codec + quality args for `encoder`, with quality value `q`
-    (the libx264 CRF the call site would otherwise have passed)."""
+def encoder_video_args(encoder: str, quality: str = "Balanced") -> list[str]:
+    """Codec + preset + quality args for `encoder` at the given quality tier
+    ("Fast" | "Balanced" | "High quality"). Unknown tiers fall back to
+    "Balanced"."""
     spec = _ENCODER_SPECS.get(encoder, _ENCODER_SPECS["libx264"])
-    return [a.replace("{q}", str(q)) for a in spec["args"]]
+    if quality not in spec["presets"]:
+        quality = "Balanced"
+    preset = spec["presets"][quality]
+    q = spec["q"][quality]
+    return [a.replace("{preset}", preset).replace("{q}", str(q)) for a in spec["template"]]
 
 
 def encoder_sessions(encoder: str) -> int:

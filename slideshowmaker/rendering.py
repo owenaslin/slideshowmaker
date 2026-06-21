@@ -38,7 +38,8 @@ _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 
 class RenderMixin:
     """Drives the full render: validate inputs, encode clips in parallel, apply
-    transitions (single graph or two-level chunked xfade), then mix audio."""
+    transitions (per-boundary xfade pieces stitched with the concat demuxer),
+    then mix audio."""
 
     @staticmethod
     def _skip_name_list(paths: list[str], cap: int = 10) -> str:
@@ -137,7 +138,9 @@ class RenderMixin:
 
     def _cancel_render(self) -> None:
         self._rendering = False
-        # Terminate all parallel clip workers
+        # Terminate all parallel clip workers and the concat / audio phase
+        # process. _ffmpeg_proc is read under the same lock that guards its
+        # assignment, so this can't race with a worker swapping it out.
         with self._procs_lock:
             for proc in self._ffmpeg_procs:
                 try:
@@ -145,10 +148,10 @@ class RenderMixin:
                 except Exception:
                     pass
             self._ffmpeg_procs.clear()
-        # Terminate concat / audio phase process
-        if self._ffmpeg_proc:
+            single = self._ffmpeg_proc
+        if single:
             try:
-                self._ffmpeg_proc.terminate()
+                single.terminate()
             except Exception:
                 pass
         self._set_busy(False)
@@ -301,6 +304,8 @@ class RenderMixin:
         pref_map = {"Auto": "auto", "Hardware": "hardware", "Software": "software"}
         preferred = pref_map.get(getattr(self, "video_encoder", None) and self.video_encoder.get(), "auto")
         self._encoder = detect_video_encoder(preferred)
+        # Quality tier (preset + CRF/qp), shared by every encode in this render.
+        self._quality = getattr(self, "video_quality", None) and self.video_quality.get() or "Balanced"
 
         # Parallelism: run N ffmpeg workers simultaneously, each with T threads.
         # Target: fully occupy all logical processors without over-subscribing.
@@ -316,7 +321,6 @@ class RenderMixin:
 
         tmpdir:              str | None = None
         clips_concat_path:  str | None = None
-        filter_script_path: str | None = None
         tmp_video:           str | None = None
         audio_tmp_to_delete: str | None = None
 
@@ -334,6 +338,7 @@ class RenderMixin:
             # already includes crossfade padding for still images; t_dur is the
             # capped transition length (0.0 when transitions are off).
             durs, t_dur = self._clip_durations(files, title_image, title_dur)
+            transitions = self.transition_type.get() != "None (Cut)"
 
             paths_in_order = ([title_image] if title_image else []) + list(files)
             # (path, encoded_dur) for every clip; workers fill clips[] by index.
@@ -369,34 +374,28 @@ class RenderMixin:
 
                 rw, rh = res.split(":")
 
-                # Build the video filter pipeline dynamically for this clip
-                if ext in IMAGE_EXTS:
-                    if self.use_blur_bg.get():
-                        vf_prefix = (
-                            f"split[s0][s1];"
-                            f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
-                            f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
-                            f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
-                        )
-                    else:
-                        vf_prefix = (
-                            f"scale={res}:force_original_aspect_ratio=decrease,"
-                            f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
-                        )
+                # Build the video filter pipeline dynamically for this clip. The
+                # scale/pad vs blur-background choice is identical for images and
+                # videos, so it depends only on use_blur_bg.
+                if self.use_blur_bg.get():
+                    # Blurred fill behind the letterboxed foreground. The blur is
+                    # computed on a tiny downscaled copy and then upscaled to
+                    # cover the frame: boxblur cost grows with pixel count, so
+                    # blurring at ~120p instead of full res is far cheaper (a big
+                    # win at 4K) and looks identical once it's this blurred. The
+                    # small radius is enough at that size.
+                    vf_prefix = (
+                        f"split[s0][s1];"
+                        f"[s0]scale=-2:120,boxblur=4,"
+                        f"scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}[bg];"
+                        f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
+                        f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+                    )
                 else:
-                    # Video clip
-                    if self.use_blur_bg.get():
-                        vf_prefix = (
-                            f"split[s0][s1];"
-                            f"[s0]scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},boxblur=20[bg];"
-                            f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
-                            f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
-                        )
-                    else:
-                        vf_prefix = (
-                            f"scale={res}:force_original_aspect_ratio=decrease,"
-                            f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
-                        )
+                    vf_prefix = (
+                        f"scale={res}:force_original_aspect_ratio=decrease,"
+                        f"pad={res}:(ow-iw)/2:(oh-ih)/2:color=black"
+                    )
 
                 # Add caption overlay if present. The caption is written to a
                 # sidecar file in tmpdir and pulled in via drawtext=textfile,
@@ -432,6 +431,15 @@ class RenderMixin:
                 # Set command inputs and mapping (adding silent audio where necessary)
                 has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
+                enc = encoder_video_args(self._encoder, self._quality)
+                # With transitions, phase 2 trims the body out of this clip with a
+                # stream-copy (-c copy), which can only cut on keyframes. Encode
+                # every frame as a keyframe (all-intra, -g 1) so those cuts are
+                # frame-exact and the body never re-encodes. (Larger temp files,
+                # but they're deleted at the end.) The cut path stream-copy-concats
+                # whole clips, so it needs no all-intra.
+                intra = ["-g", "1"] if transitions else []
+
                 if ext in IMAGE_EXTS:
                     cmd = [
                         "ffmpeg", "-y",
@@ -440,7 +448,7 @@ class RenderMixin:
                         "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                         "-vf", vf,
                         "-map", "0:v:0", "-map", "1:a:0",
-                        *encoder_video_args(self._encoder, 23),
+                        *enc, *intra,
                         *_INTERMEDIATE_AUDIO,
                         "-threads", str(tpt), clip,
                     ]
@@ -452,7 +460,7 @@ class RenderMixin:
                             "-i", path,
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "0:a:0",
-                            *encoder_video_args(self._encoder, 23),
+                            *enc, *intra,
                             *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
@@ -463,7 +471,7 @@ class RenderMixin:
                             "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                             "-vf", vf,
                             "-map", "0:v:0", "-map", "1:a:0",
-                            *encoder_video_args(self._encoder, 23),
+                            *enc, *intra,
                             *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), clip,
                         ]
@@ -500,12 +508,17 @@ class RenderMixin:
                     f"Encoded {c}/{n}: {nm}"
                 ))
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
                 futs = [ex.submit(encode_clip, i, p, d) for i, (p, d) in enumerate(all_inputs)]
                 for fut in concurrent.futures.as_completed(futs):
                     if not self._rendering:
                         break
                     fut.result()  # re-raises any exception from encode_clip
+            finally:
+                # On cancel, drop queued-but-unstarted clips instead of letting
+                # the pool drain them; running workers exit fast (procs killed).
+                ex.shutdown(wait=True, cancel_futures=True)
 
             if not self._rendering:
                 return
@@ -540,15 +553,17 @@ class RenderMixin:
                     "-c", "copy",
                     tmp_video,
                 ]
-                self._ffmpeg_proc = subprocess.Popen(
+                proc = subprocess.Popen(
                     concat_cmd,
                     stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace",
                     creationflags=SUBPROCESS_FLAGS,
                 )
-                _, stderr = self._ffmpeg_proc.communicate()
+                with self._procs_lock:
+                    self._ffmpeg_proc = proc
+                _, stderr = proc.communicate()
                 self.after(0, lambda: self._set_busy(False))
-                if self._ffmpeg_proc.returncode != 0 and self._rendering:
+                if proc.returncode != 0 and self._rendering:
                     raise RuntimeError(
                         "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
                     )
@@ -560,10 +575,15 @@ class RenderMixin:
                 # long render aborts with -12 "Cannot allocate memory" — no matter
                 # how few inputs each graph has. So we never let one filtergraph
                 # span the timeline: render each transition as its own ~t_dur clip
-                # (two tiny inputs), trim each clip's interior into a "body" clip,
-                # then stitch everything with the concat *demuxer* (-c copy),
+                # (two tiny inputs), stream-copy each clip's interior into a "body"
+                # clip, then stitch everything with the concat *demuxer* (-c copy),
                 # which uses no filtergraph at all. Every graph touches only
                 # ~t_dur of video, so peak memory is flat for any slideshow length.
+                #
+                # The body extraction is a pure -c copy (no re-encode): phase 1
+                # encoded these clips all-intra, so the interior cut lands on
+                # keyframes and the body costs only a remux. Only the ~t_dur
+                # transition pieces re-encode.
                 trans_name = "fade" if self.transition_type.get() == "Crossfade" else "fadeblack"
 
                 # durs / t_dur were computed once up front (and match the lengths
@@ -578,7 +598,7 @@ class RenderMixin:
                 ps = 75 if has_music else 85
                 pe = 85 if has_music else 95
 
-                enc    = encoder_video_args(self._encoder, 23)
+                enc    = encoder_video_args(self._encoder, self._quality)
                 fps_s  = str(fps)
                 eps    = 0.5 / float(fps)        # sub-frame slack
                 jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
@@ -586,7 +606,10 @@ class RenderMixin:
 
                 for i in range(n):
                     # Body = clip interior, with the transition overlap trimmed
-                    # off whichever end(s) participate in a crossfade.
+                    # off whichever end(s) participate in a crossfade. Pure remux
+                    # (-c copy): the all-intra clips let the cut land on keyframes,
+                    # so the body never re-encodes. -ss before -i for keyframe-
+                    # accurate input seeking; -t after -i bounds the output.
                     start    = 0.0 if i == 0 else t_dur
                     end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
                     body_dur = end - start
@@ -594,11 +617,9 @@ class RenderMixin:
                         out = f"body_{i:05d}.mkv"
                         jobs.append((out, [
                             "ffmpeg", "-y",
-                            "-ss", f"{start:.3f}", "-t", f"{body_dur:.3f}",
-                            "-i", clip_names[i],
-                            "-vf", f"fps={fps_s},format=yuv420p",
-                            *enc, *_INTERMEDIATE_AUDIO,
-                            "-threads", "2", out,
+                            "-ss", f"{start:.3f}", "-i", clip_names[i],
+                            "-t", f"{body_dur:.3f}",
+                            "-map", "0", "-c", "copy", out,
                         ]))
                         piece_order.append(out)
 
@@ -617,7 +638,7 @@ class RenderMixin:
                              f"[0:a][1:a]acrossfade=duration={t_dur:.3f}[a]"),
                             "-map", "[v]", "-map", "[a]",
                             *enc, *_INTERMEDIATE_AUDIO,
-                            "-threads", "2", out,
+                            "-threads", str(tpt), out,
                         ]))
                         piece_order.append(out)
 
@@ -646,12 +667,15 @@ class RenderMixin:
 
                 # Pieces are independent — run them in parallel (bounded by the
                 # encoder's session limit, like the clip-encode phase).
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                try:
                     futs = [ex.submit(run_job, nm, cmd) for nm, cmd in jobs]
                     for fut in concurrent.futures.as_completed(futs):
                         if not self._rendering:
                             break
                         fut.result()
+                finally:
+                    ex.shutdown(wait=True, cancel_futures=True)
 
                 if not self._rendering:
                     return
@@ -736,7 +760,7 @@ class RenderMixin:
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-            for p in (clips_concat_path, filter_script_path, audio_tmp_to_delete, tmp_video):
+            for p in (clips_concat_path, audio_tmp_to_delete, tmp_video):
                 if p and os.path.exists(p):
                     try:
                         os.remove(p)
@@ -807,17 +831,19 @@ class RenderMixin:
         prog_end: float,
         cwd: str | None = None,
     ) -> None:
-        self._ffmpeg_proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
             creationflags=SUBPROCESS_FLAGS,
         )
+        with self._procs_lock:
+            self._ffmpeg_proc = proc
         stderr_lines: list[str] = []
-        assert self._ffmpeg_proc.stderr is not None
+        assert proc.stderr is not None
 
-        for line in self._ffmpeg_proc.stderr:
+        for line in proc.stderr:
             stderr_lines.append(line)
             if not self._rendering:
                 break
@@ -836,8 +862,8 @@ class RenderMixin:
                 except (ValueError, IndexError):
                     pass
 
-        self._ffmpeg_proc.wait()
-        rc = self._ffmpeg_proc.returncode
+        proc.wait()
+        rc = proc.returncode
         if rc != 0 and self._rendering:
             tail = "".join(stderr_lines[-40:])
             raise RuntimeError(f"ffmpeg exited with code {rc}.\n\nffmpeg output:\n{tail}")

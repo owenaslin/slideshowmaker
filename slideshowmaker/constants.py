@@ -37,10 +37,3 @@ RES_VALUES = {
 
 PREVIEW_W = 192
 PREVIEW_H = 144
-
-# Max inputs in a single crossfade (xfade/acrossfade) graph. A deeper chain
-# buffers too many decoded frames at once and ffmpeg aborts with -12 "Cannot
-# allocate memory", so larger slideshows are reduced via repeated bounded
-# passes instead of one giant graph. This is the base value for 1080p; it is
-# scaled down at higher resolutions (see _do_render) where each frame is bigger.
-TRANSITION_CHUNK = 8

@@ -20,6 +20,7 @@ from .theme import (
     GREEN, RED,
 )
 from .constants import RESOLUTIONS, RES_VALUES
+from .ffmpeg_utils import QUALITY_TIERS
 from .widgets import button, set_button_state, Checkbox, round_rect, add_tooltip
 from .mediaview import MediaView
 from .media import MediaMixin
@@ -59,6 +60,7 @@ class SlideshowMaker(
         self.resolution   = tk.StringVar(value=RESOLUTIONS[0])
         self.fps          = tk.StringVar(value="30")
         self.video_encoder = tk.StringVar(value="Auto")  # Auto | Hardware | Software
+        self.video_quality = tk.StringVar(value="Balanced")  # Fast | Balanced | High quality
         self.loop_music   = tk.BooleanVar(value=True)
         self.mute_videos  = tk.BooleanVar(value=False)
         self.transition_type = tk.StringVar(value="Crossfade")
@@ -87,8 +89,25 @@ class SlideshowMaker(
         theme.init_fonts(self)
         theme.apply_style(self)
         self._build_ui()
+        self._bind_shortcuts()
         self._size_and_center()
         self.after(200, self._check_ffmpeg)
+
+    def _bind_shortcuts(self) -> None:
+        """Wire the media-list keyboard shortcuts the toolbar tooltips advertise
+        (Ctrl+X / Ctrl+V). Bound app-wide, but skipped while focus is in a text
+        field so Ctrl+X / Ctrl+V there still cut/paste *text* as usual."""
+        self.bind_all("<Control-x>", lambda e: self._media_shortcut(e, self._cut_selected))
+        self.bind_all("<Control-X>", lambda e: self._media_shortcut(e, self._cut_selected))
+        self.bind_all("<Control-v>", lambda e: self._media_shortcut(e, self._paste_clipboard))
+        self.bind_all("<Control-V>", lambda e: self._media_shortcut(e, self._paste_clipboard))
+
+    def _media_shortcut(self, event, action):
+        # In an editable text widget, let the widget's own cut/paste win.
+        if isinstance(event.widget, (tk.Entry, tk.Text)):
+            return
+        action()
+        return "break"
 
     def _size_and_center(self) -> None:
         """Pick a window size proportional to the actual screen (capped at the
@@ -502,6 +521,15 @@ class SlideshowMaker(
         c2.pack(side="left", fill="x", expand=True, padx=(self._px(6), 0))
         self._field_label(c2, "Encoder")
         self._combo(c2, self.video_encoder, ["Auto", "Hardware", "Software"])
+        tk.Frame(parent, bg=SETTINGS_BG, height=self._px(16)).pack()
+
+        self._field_label(parent, "Quality")
+        self._combo(parent, self.video_quality, list(QUALITY_TIERS))
+        tk.Label(parent, text="Higher quality looks better and makes smaller files, "
+                              "but renders slower.",
+                 bg=SETTINGS_BG, fg=TEXT_FAINT, font=theme.font(9),
+                 wraplength=self._px(260), justify="left", anchor="w").pack(
+            fill="x", pady=(self._px(4), 0))
         tk.Frame(parent, bg=SETTINGS_BG, height=self._px(16)).pack()
 
         Checkbox(parent, self.mute_videos, "Mute original video audio",

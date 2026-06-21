@@ -3,6 +3,7 @@
 import os
 import subprocess
 import threading
+import concurrent.futures
 from tkinter import filedialog, messagebox
 from pathlib import Path
 
@@ -71,22 +72,39 @@ class MediaMixin:
             return False
 
     def _validate_files_async(self, paths: list[str]) -> None:
-        """Probe each newly added file in a background thread; mark invalid ones.
-        Stops immediately if _validation_stop is set (e.g. when render begins)."""
+        """Probe each newly added file in a background thread pool; mark invalid
+        ones. Each probe spawns an ffmpeg process (~50-150 ms), so adding many
+        files serially is slow — fan them out across a small pool. Stops promptly
+        if _validation_stop is set (e.g. when render begins)."""
         self._validation_stop.clear()
 
         def _run():
             total = len(paths)
-            for idx, path in enumerate(paths, start=1):
-                if self._validation_stop.is_set():
-                    return  # render started (or closing); leave status as-is
-                if path not in self.media_files:
-                    continue  # was removed before we got to it
+            done = [0]
+            lock = threading.Lock()
+            workers = min(8, (os.cpu_count() or 4) * 2)
+
+            def probe(path: str) -> None:
+                if self._validation_stop.is_set() or path not in self.media_files:
+                    return  # cancelled, or removed before we got to it
                 if not self._probe_file(path):
-                    self._invalid_files.add(path)
+                    self._invalid_files.add(path)   # set.add is atomic under the GIL
                     self.after(0, self._refresh_list)
-                self.after(0, lambda c=idx, t=total: self._set_status(
+                with lock:
+                    done[0] += 1
+                    c = done[0]
+                self.after(0, lambda c=c, t=total: self._set_status(
                     f"Validating media… {c}/{t}"))
+
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
+                futs = [ex.submit(probe, p) for p in paths]
+                for fut in concurrent.futures.as_completed(futs):
+                    if self._validation_stop.is_set():
+                        break
+                    fut.result()
+            finally:
+                ex.shutdown(wait=True, cancel_futures=True)
             if not self._validation_stop.is_set():
                 n   = len(self.media_files)
                 inv = sum(1 for p in self.media_files if p in self._invalid_files)

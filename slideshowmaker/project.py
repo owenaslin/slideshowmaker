@@ -21,7 +21,7 @@ class ProjectMixin:
     # Settings stored verbatim: each name is both the JSON key and the
     # attribute holding the tk.Variable to read/write.
     _PROJECT_VARS = (
-        "photo_dur", "resolution", "fps", "video_encoder",
+        "photo_dur", "resolution", "fps", "video_encoder", "video_quality",
         "loop_music", "mute_videos", "transition_type", "transition_dur",
         "use_blur_bg", "use_ducking", "sync_to_beat", "fit_to_music",
         "use_title_image", "title_image_path", "title_image_dur",
