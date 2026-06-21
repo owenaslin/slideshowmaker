@@ -2,6 +2,7 @@
 build/
 dist/
 *.spec
+!SlideshowMaker.spec
 
 # Bundled ffmpeg binaries (large; fetched/copied locally for self-contained builds)
 vendor/
@@ -9,6 +10,7 @@ vendor/
 # Python
 __pycache__/
 *.py[cod]
+.venv/
 
 # VS Code
 .vscode/

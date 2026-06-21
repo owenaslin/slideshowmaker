@@ -1,0 +1,15 @@
+[project]
+name = "slideshowmaker"
+version = "1.0.0"
+description = "Desktop GUI for building MP4 video slideshows from photos, videos, and music"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+
+[project.scripts]
+slideshowmaker = "slideshowmaker.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/owenaslin/slideshowmaker"
+"Bug Tracker" = "https://github.com/owenaslin/slideshowmaker/issues"
+Changelog = "https://github.com/owenaslin/slideshowmaker/blob/main/CHANGELOG.md"
