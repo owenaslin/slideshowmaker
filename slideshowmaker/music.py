@@ -1,5 +1,7 @@
 """Music playlist management and a lightweight BPM estimator."""
 
+from __future__ import annotations
+
 import subprocess
 import threading
 from tkinter import filedialog
@@ -7,6 +9,7 @@ from pathlib import Path
 
 from .constants import AUDIO_EXTS, SUBPROCESS_FLAGS
 from .ffmpeg_utils import cached_audio_duration
+from .helpers import ext_pattern, shift_items
 
 
 class MusicMixin:
@@ -15,10 +18,9 @@ class MusicMixin:
     self._music_count_lbl, self.cached_bpm, and self._update_estimate."""
 
     def _add_music(self) -> None:
-        audio_ext = " ".join(f"*{e}" for e in sorted(AUDIO_EXTS))
         paths = filedialog.askopenfilenames(
             title="Select Music Files",
-            filetypes=[("Audio files", audio_ext), ("All files", "*.*")],
+            filetypes=[("Audio files", ext_pattern(AUDIO_EXTS)), ("All files", "*.*")],
         )
         added = 0
         for p in paths:
@@ -34,26 +36,18 @@ class MusicMixin:
         self._refresh_music_list()
 
     def _move_music_up(self) -> None:
-        sel = list(self._music_listbox.curselection())
-        if not sel or sel[0] == 0:
-            return
-        for i in sel:
-            self.music_files[i - 1], self.music_files[i] = (
-                self.music_files[i], self.music_files[i - 1])
-        self._refresh_music_list()
-        for i in sel:
-            self._music_listbox.selection_set(i - 1)
+        self._shift_selected_music(-1)
 
     def _move_music_down(self) -> None:
-        sel = list(self._music_listbox.curselection())
-        if not sel or sel[-1] >= len(self.music_files) - 1:
+        self._shift_selected_music(1)
+
+    def _shift_selected_music(self, step: int) -> None:
+        moved = shift_items(self.music_files, self._music_listbox.curselection(), step)
+        if not moved:
             return
-        for i in reversed(sel):
-            self.music_files[i], self.music_files[i + 1] = (
-                self.music_files[i + 1], self.music_files[i])
         self._refresh_music_list()
-        for i in sel:
-            self._music_listbox.selection_set(i + 1)
+        for i in moved:
+            self._music_listbox.selection_set(i)
 
     def _refresh_music_list(self) -> None:
         self._music_listbox.delete(0, "end")

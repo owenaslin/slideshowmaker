@@ -4,14 +4,17 @@ Coupled to the Tk app via self.after / self._set_status / self._set_busy /
 self._prog_var / self._rendering, matching the rest of the GUI's threading model.
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import tempfile
 import threading
 import concurrent.futures
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from tkinter import messagebox
 
 from .constants import RES_VALUES, IMAGE_EXTS, SUBPROCESS_FLAGS
 from .ffmpeg_utils import (
@@ -50,6 +53,8 @@ class RenderMixin:
         return names
 
     def _start_render(self) -> None:
+        from tkinter import messagebox   # deferred: keeps this module tkinter-free
+
         if not self.media_files:
             messagebox.showerror("Nothing to Render", "Please add at least one photo or video.")
             return
@@ -138,22 +143,15 @@ class RenderMixin:
 
     def _cancel_render(self) -> None:
         self._rendering = False
-        # Terminate all parallel clip workers and the concat / audio phase
-        # process. _ffmpeg_proc is read under the same lock that guards its
-        # assignment, so this can't race with a worker swapping it out.
+        # Terminate every running ffmpeg. _rendering was cleared first, so a
+        # worker that starts one after this loop kills it itself (see
+        # _tracked_process).
         with self._procs_lock:
             for proc in self._ffmpeg_procs:
                 try:
                     proc.terminate()
                 except Exception:
                     pass
-            self._ffmpeg_procs.clear()
-            single = self._ffmpeg_proc
-        if single:
-            try:
-                single.terminate()
-            except Exception:
-                pass
         self._set_busy(False)
         self._set_status("Cancelled.")
         self._render_btn.config(state="normal")
@@ -508,27 +506,8 @@ class RenderMixin:
                             "-threads", str(tpt), clip,
                         ]
 
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=tmpdir,   # so drawtext can reference the caption file by basename
-                    stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    text=True, encoding="utf-8", errors="replace",
-                    creationflags=SUBPROCESS_FLAGS,
-                )
-                with self._procs_lock:
-                    self._ffmpeg_procs.append(proc)
-                _, stderr = proc.communicate()
-                with self._procs_lock:
-                    try:
-                        self._ffmpeg_procs.remove(proc)
-                    except ValueError:
-                        pass
-
-                if proc.returncode != 0 and self._rendering:
-                    raise RuntimeError(
-                        f"Failed to process '{name}'.\n\nffmpeg output:\n"
-                        + stderr[-800:]
-                    )
+                # cwd=tmpdir so drawtext can reference the caption file by basename
+                self._run_tracked(cmd, tmpdir, f"Failed to process '{name}'.")
 
                 clips[i] = clip
                 with lock:
@@ -585,20 +564,8 @@ class RenderMixin:
                     "-c", "copy",
                     tmp_video,
                 ]
-                proc = subprocess.Popen(
-                    concat_cmd,
-                    stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    text=True, encoding="utf-8", errors="replace",
-                    creationflags=SUBPROCESS_FLAGS,
-                )
-                with self._procs_lock:
-                    self._ffmpeg_proc = proc
-                _, stderr = proc.communicate()
+                self._run_tracked(concat_cmd, None, "Failed to concatenate clips.")
                 self.after(0, lambda: self._set_busy(False))
-                if proc.returncode != 0 and self._rendering:
-                    raise RuntimeError(
-                        "Failed to concatenate clips.\n\nffmpeg output:\n" + stderr[-800:]
-                    )
             else:
                 # With transitions (Crossfade or Dip to Black).
                 #
@@ -732,6 +699,9 @@ class RenderMixin:
                 ]
                 self._run_tracked(concat_cmd, tmpdir, "Failed to join transition pieces.")
                 self.after(0, lambda: self._set_busy(False))
+
+            if not self._rendering:
+                return   # cancelled while joining; don't touch the output file
 
             self.after(0, lambda: self._prog_var.set(85 if has_music else 95))
 
@@ -903,47 +873,37 @@ class RenderMixin:
         prog_end: float,
         cwd: str | None = None,
     ) -> None:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-            creationflags=SUBPROCESS_FLAGS,
-        )
-        with self._procs_lock:
-            self._ffmpeg_proc = proc
         stderr_lines: list[str] = []
-        assert proc.stderr is not None
+        with self._tracked_process(cmd, cwd) as proc:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                if not self._rendering:
+                    break
+                if "time=" in line:
+                    try:
+                        ts = line.split("time=")[1].split()[0]
+                        h, m, s = ts.split(":")
+                        cur = int(h) * 3600 + int(m) * 60 + float(s)
+                        frac = min(1.0, cur / total_dur) if total_dur > 0 else 0
+                        pct = prog_start + frac * (prog_end - prog_start)
+                        self.after(0, lambda p=pct: self._prog_var.set(p))
+                        self.after(0, lambda c=cur, t=total_dur: self._set_status(
+                            f"Rendering… {c:.1f}s / {t:.1f}s  ({c/t*100:.0f}%)"
+                            if t > 0 else "Rendering…"
+                        ))
+                    except (ValueError, IndexError):
+                        pass
+            rc = proc.wait()
 
-        for line in proc.stderr:
-            stderr_lines.append(line)
-            if not self._rendering:
-                break
-            if "time=" in line:
-                try:
-                    ts = line.split("time=")[1].split()[0]
-                    h, m, s = ts.split(":")
-                    cur = int(h) * 3600 + int(m) * 60 + float(s)
-                    frac = min(1.0, cur / total_dur) if total_dur > 0 else 0
-                    pct = prog_start + frac * (prog_end - prog_start)
-                    self.after(0, lambda p=pct: self._prog_var.set(p))
-                    self.after(0, lambda c=cur, t=total_dur: self._set_status(
-                        f"Rendering… {c:.1f}s / {t:.1f}s  ({c/t*100:.0f}%)"
-                        if t > 0 else "Rendering…"
-                    ))
-                except (ValueError, IndexError):
-                    pass
-
-        proc.wait()
-        rc = proc.returncode
         if rc != 0 and self._rendering:
             tail = "".join(stderr_lines[-40:])
             raise RuntimeError(f"ffmpeg exited with code {rc}.\n\nffmpeg output:\n{tail}")
 
-    def _run_tracked(self, cmd: list[str], cwd: str | None, errmsg: str) -> None:
-        """Run an ffmpeg command synchronously, registering the process so it can
-        be terminated on cancel. Raises RuntimeError with `errmsg` and the stderr
-        tail on non-zero exit (while still rendering)."""
+    @contextmanager
+    def _tracked_process(self, cmd: list[str], cwd: str | None) -> Iterator[subprocess.Popen]:
+        """Start an ffmpeg command with its stderr piped, registered for the
+        duration of the block so _cancel_render can terminate it."""
         proc = subprocess.Popen(
             cmd, cwd=cwd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -952,16 +912,25 @@ class RenderMixin:
         )
         with self._procs_lock:
             self._ffmpeg_procs.append(proc)
-        _, stderr = proc.communicate()
-        with self._procs_lock:
-            try:
+            if not self._rendering:      # cancelled while this was starting
+                proc.terminate()
+        try:
+            yield proc
+        finally:
+            with self._procs_lock:
                 self._ffmpeg_procs.remove(proc)
-            except ValueError:
-                pass
+
+    def _run_tracked(self, cmd: list[str], cwd: str | None, errmsg: str) -> None:
+        """Run an ffmpeg command to completion. Raises RuntimeError with `errmsg`
+        and the stderr tail on non-zero exit (while still rendering)."""
+        with self._tracked_process(cmd, cwd) as proc:
+            _, stderr = proc.communicate()
         if proc.returncode != 0 and self._rendering:
             raise RuntimeError(errmsg + "\n\nffmpeg output:\n" + (stderr or "")[-800:])
 
     def _on_render_complete(self, error: str | None) -> None:
+        from tkinter import messagebox   # deferred: keeps this module tkinter-free
+
         was_rendering = self._rendering
         self._rendering = False
         self._set_busy(False)

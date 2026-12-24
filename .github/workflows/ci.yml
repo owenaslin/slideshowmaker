@@ -8,14 +8,43 @@ on:
 
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.9", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Run tests
-        run: python -m unittest tests.test_timing -v
+        run: python -m unittest discover -s tests -v
+
+      - name: Install the package
+        run: pip install .
+
+      # Windows Pythons always include tkinter. Run outside the checkout so the
+      # installed copy is the one imported.
+      - name: Import the installed app
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}
+        run: python -c "import slideshowmaker.app"
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Lint
+        run: |
+          pip install ruff
+          ruff check .
