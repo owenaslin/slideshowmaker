@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Slideshows with music and transitions no longer lose their ending, and videos'
+  own sound no longer drops out during transitions
 - The app now starts on Python 3.9, as documented; it previously crashed on import
 - Invalid files are marked in the media list as soon as validation finds them, and
   the mark clears if the file is readable when re-added

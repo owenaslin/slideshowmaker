@@ -39,6 +39,19 @@ from .ffmpeg_utils import (
 _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 
 
+def _audio_crossfade(dur: float) -> str:
+    """Filtergraph blending [0:a] into [1:a] over their whole `dur` seconds.
+
+    Not acrossfade: given inputs no longer than the fade itself, as transition
+    pieces are, it outputs no audio at all. That silences every transition, and
+    the ducking filter (which counts samples, not timestamps) then ends early,
+    so -shortest cuts the end off the video. apad/atrim pin the exact length."""
+    return (f"[0:a]afade=t=out:st=0:d={dur:.3f}[a_out];"
+            f"[1:a]afade=t=in:st=0:d={dur:.3f}[a_in];"
+            f"[a_out][a_in]amix=inputs=2:duration=longest:normalize=0,"
+            f"apad,atrim=duration={dur:.3f}[a]")
+
+
 class RenderMixin:
     """Drives the full render: validate inputs, encode clips in parallel, apply
     transitions (per-boundary xfade pieces stitched with the concat demuxer),
@@ -634,7 +647,7 @@ class RenderMixin:
                             "-filter_complex",
                             (f"[0:v][1:v]xfade=transition={trans_name}:"
                              f"duration={t_dur:.3f}:offset=0,fps={fps_s},format=yuv420p[v];"
-                             f"[0:a][1:a]acrossfade=duration={t_dur:.3f}[a]"),
+                             f"{_audio_crossfade(t_dur)}"),
                             "-map", "[v]", "-map", "[a]",
                             *enc, *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), out,
@@ -745,13 +758,18 @@ class RenderMixin:
                     fade_st  = max(0.0, audio_end - fade_dur)
 
                 mix_label = "[mix]" if fade_out else "[a]"
+                # The joined pieces leave tiny timestamp gaps in the video's audio.
+                # The filters below count samples, so unfilled gaps would add up
+                # and end the mix early, and -shortest would then cut the video.
+                fill = "[1:a]aresample=async=1:first_pts=0"
                 if self.use_ducking.get() and not self.mute_videos.get():
                     # Duck music [0:a] when video audio [1:a] has sound, then mix them
-                    filter_str = ("[0:a][1:a]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; "
-                                  f"[music_ducked][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}")
+                    filter_str = (f"{fill},asplit=2[va1][va2]; "
+                                  "[0:a][va1]sidechaincompress=threshold=0.05:ratio=20:attack=15:release=1000[music_ducked]; "
+                                  f"[music_ducked][va2]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}")
                 else:
                     # Plain mix
-                    filter_str = f"[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}"
+                    filter_str = f"{fill}[va]; [0:a][va]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0{mix_label}"
                 if fade_out:
                     filter_str += f"; [mix]afade=t=out:st={fade_st:.3f}:d={fade_dur:.3f}[a]"
 
