@@ -4,7 +4,7 @@ padding, and the fit-to-music solver.
 Pure logic only — no ffmpeg/ffprobe and no disk access (image paths are matched
 by extension), so these run anywhere with just the standard library:
 
-    python -m unittest tests.test_timing      # from the repo root
+    python -m unittest discover -s tests      # everything, from the repo root
     python tests/test_timing.py
 """
 
@@ -127,6 +127,42 @@ class FitToMusicTest(unittest.TestCase):
         # Absurdly long music with one photo clamps at the 120s ceiling.
         app = FakeApp(fit=True, music=["s.mp3"], music_total=100000.0)
         self.assertEqual(app._fit_photo_dur(IMG[:1], None, 5.0), 120.0)
+
+
+class PlaylistApp(RenderMixin):
+    """RenderMixin with fixed song lengths instead of probed files."""
+
+    def __init__(self, durs, *, crossfade=True, xf=2.0):
+        self._durs = list(durs)
+        self.crossfade_songs     = _Var(crossfade)
+        self.crossfade_songs_dur = _Var(xf)
+
+    def _song_durations(self):
+        return list(self._durs)
+
+
+class PlaylistLengthTest(unittest.TestCase):
+    def test_each_join_overlaps_by_the_crossfade(self):
+        self.assertEqual(PlaylistApp([60, 50, 40])._music_total(), 146.0)
+
+    def test_no_overlap_when_off_or_single_song(self):
+        self.assertEqual(PlaylistApp([60, 50], crossfade=False)._music_total(), 110)
+        self.assertEqual(PlaylistApp([60])._music_total(), 60)
+        self.assertEqual(PlaylistApp([])._music_total(), 0.0)
+
+    def test_crossfade_capped_by_shortest_song(self):
+        self.assertAlmostEqual(PlaylistApp([60, 2])._crossfade_dur(), 0.9)
+
+    def test_crossfade_has_a_floor(self):
+        self.assertEqual(PlaylistApp([60, 50], xf=0)._crossfade_dur(), 0.1)
+
+
+class SkipNameListTest(unittest.TestCase):
+    def test_lists_names_and_caps(self):
+        self.assertEqual(RenderMixin._skip_name_list(["/x/a.jpg"]), "  • a.jpg")
+        lines = RenderMixin._skip_name_list([f"/x/{i}.jpg" for i in range(12)]).splitlines()
+        self.assertEqual(len(lines), 11)
+        self.assertEqual(lines[-1], "  … and 2 more")
 
 
 if __name__ == "__main__":

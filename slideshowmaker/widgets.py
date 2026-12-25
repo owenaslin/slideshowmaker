@@ -4,10 +4,9 @@ import tkinter as tk
 
 from . import theme
 from .theme import (
-    BTN_BG, BTN_HOVER, GHOST_HOVER, TEXT, TEXT_MID, TEXT_BODY, BORDER,
+    BTN_BG, BTN_HOVER, GHOST_HOVER, TEXT_MID, TEXT_BODY, BORDER,
     ACCENT, ACCENT2, ACCENT_SOFT, ACCENT_SOFT_HOVER, ACCENT_SOFT_BORDER,
-    ACCENT_SOFT_TEXT, DANGER_TEXT, DANGER_BORDER, INPUT_BG, CARD_BG,
-    SETTINGS_BG, PANEL_BG,
+    ACCENT_SOFT_TEXT, DANGER_TEXT, DANGER_BORDER, INPUT_BG,
 )
 
 
@@ -137,8 +136,9 @@ def round_rect(canvas, x1, y1, x2, y2, r, **kw):
 
 
 class Checkbox(tk.Frame):
-    """A 16px rounded checkbox + label bound to a tk.BooleanVar, drawn to match
-    the violet accent in the design (plain ttk.Checkbutton can't be themed to it)."""
+    """A 16px (DPI-scaled) rounded checkbox + label bound to a tk.BooleanVar, drawn
+    to match the violet accent in the design (plain ttk.Checkbutton can't be themed
+    to it)."""
 
     def __init__(self, parent, variable, text, bg, command=None,
                  font_size=10, fg=TEXT_BODY):
@@ -147,13 +147,17 @@ class Checkbox(tk.Frame):
         self._cmd = command
         self._bg = bg
 
-        self._box = tk.Canvas(self, width=18, height=18, bg=bg,
+        # The app window owns the monitor's DPI scale (1.0 at 100%).
+        self._scale = getattr(self.winfo_toplevel(), "_scale", 1.0)
+
+        side = self._px(18)
+        self._box = tk.Canvas(self, width=side, height=side, bg=bg,
                               highlightthickness=0, cursor="hand2")
         self._box.pack(side="left")
         self._lbl = tk.Label(self, text=text, bg=bg, fg=fg,
                              font=theme.font(font_size), cursor="hand2",
                              anchor="w", justify="left")
-        self._lbl.pack(side="left", padx=(10, 0))
+        self._lbl.pack(side="left", padx=(self._px(10), 0))
 
         for w in (self._box, self._lbl):
             w.bind("<Button-1>", self._toggle)
@@ -164,6 +168,9 @@ class Checkbox(tk.Frame):
             variable.trace_add("write", lambda *_: self._draw())
         except Exception:
             pass
+
+    def _px(self, v):
+        return int(round(v * self._scale))
 
     def _toggle(self, _=None):
         self._var.set(not self._var.get())
@@ -177,9 +184,11 @@ class Checkbox(tk.Frame):
         on = bool(self._var.get())
         fill = ACCENT if on else INPUT_BG
         outline = ACCENT if on else "#3a3c46"
-        round_rect(c, 1, 1, 17, 17, 4, fill=fill, outline=outline, width=1)
+        px = self._px
+        round_rect(c, 1, 1, px(18) - 1, px(18) - 1, px(4),
+                   fill=fill, outline=outline, width=1)
         if on:
-            c.create_line(5, 9, 8, 12, fill="white", width=2,
+            c.create_line(px(5), px(9), px(8), px(12), fill="white", width=px(2),
                           capstyle="round")
-            c.create_line(8, 12, 13, 5, fill="white", width=2,
+            c.create_line(px(8), px(12), px(13), px(5), fill="white", width=px(2),
                           capstyle="round")

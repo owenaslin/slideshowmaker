@@ -7,6 +7,8 @@ shell with a header bar, a media browser beside a tabbed settings panel, an
 inspector strip, and an action footer.
 """
 
+from __future__ import annotations
+
 import subprocess
 import threading
 import tkinter as tk
@@ -14,12 +16,12 @@ from tkinter import ttk
 
 from . import theme
 from .theme import (
-    DARK_BG, PANEL_BG, SETTINGS_BG, CARD_BG, INPUT_BG, BTN_BG, BORDER, DIVIDER,
-    ACCENT, ACCENT2, ACCENT_SOFT, ACCENT_SOFT_BORDER, ACCENT_SOFT_TEXT,
+    DARK_BG, PANEL_BG, SETTINGS_BG, CARD_BG, INPUT_BG, BORDER, DIVIDER,
+    ACCENT, ACCENT2, ACCENT_SOFT, ACCENT_SOFT_TEXT,
     ACCENT_SEL, TEXT, TEXT_MID, TEXT_BODY, TEXT_DIM, TEXT_DIMMER, TEXT_FAINT,
     GREEN, RED,
 )
-from .constants import RESOLUTIONS, RES_VALUES
+from .constants import RESOLUTIONS
 from .ffmpeg_utils import QUALITY_TIERS
 from .widgets import button, set_button_state, Checkbox, round_rect, add_tooltip
 from .mediaview import MediaView
@@ -76,8 +78,7 @@ class SlideshowMaker(
         self.fit_to_music    = tk.BooleanVar(value=False)
         self.cached_bpm      = 120.0
 
-        self._ffmpeg_proc:  subprocess.Popen | None = None
-        self._ffmpeg_procs: list[subprocess.Popen] = []   # parallel clip workers
+        self._ffmpeg_procs: list[subprocess.Popen] = []   # running render processes
         self._procs_lock    = threading.Lock()
         self._rendering     = False
         self._preview_photo: tk.PhotoImage | None = None  # keep ref alive
@@ -156,7 +157,6 @@ class SlideshowMaker(
         logo = tk.Canvas(left, width=self._px(30), height=self._px(30),
                          bg=PANEL_BG, highlightthickness=0)
         logo.pack(side="left", pady=self._px(12))
-        s = self._scale
         round_rect(logo, 1, 1, self._px(30) - 1, self._px(30) - 1, self._px(8),
                    fill=ACCENT2, outline="")
         cx, cy = self._px(15), self._px(15)

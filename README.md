@@ -90,8 +90,24 @@ slideshowmaker/
   constants.py    — file types, resolutions, config
   theme.py        — dark-theme colour tokens
   widgets.py      — reusable UI components
+  helpers.py      — small shared pure functions
 tests/
-  test_timing.py  — unit tests for clip timing and fit-to-music logic
+  test_timing.py       — clip timing, fit-to-music and playlist length
+  test_ffmpeg_utils.py — encoder arguments and probe caching
+  test_media.py        — list reordering, removal and invalid-file marks
+  test_audio_crossfade.py — transition audio keeps its full length
+  test_cancel.py       — cancelling stops cleanly before the output file
+  test_imports.py      — non-GUI modules import without tkinter
+```
+
+## Development
+
+The tests need only the standard library: no tkinter or display. The
+audio-crossfade test also needs ffmpeg and is skipped without it.
+
+```bash
+python -m unittest discover -s tests
+pip install -e ".[dev]" && ruff check .
 ```
 
 ---
