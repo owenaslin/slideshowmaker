@@ -11,7 +11,8 @@ All notable changes to this project will be documented in this file.
 - Invalid files are marked in the media list as soon as validation finds them, and
   the mark clears if the file is readable when re-added
 - Removing a file also discards its caption and invalid mark
-- Cancelling while clips are being joined no longer goes on to write the output file
+- Cancelling while clips or songs are being joined stops at once, without touching
+  the output file, and a new render can't start until the old one has stopped
 - Checkboxes scale with the display's DPI
 - On macOS and Linux, a missing ffmpeg shows install instructions instead of
   offering a Windows download

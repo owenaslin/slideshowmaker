@@ -13,7 +13,8 @@ from .constants import SUBPROCESS_FLAGS
 
 class FfmpegSetupMixin:
     """Checks for ffmpeg on startup. If it's missing, offers to download a static
-    build on Windows, or explains how to install it elsewhere. Expects the host to provide self._set_status."""
+    build on Windows, or explains how to install it elsewhere. Expects the host
+    to provide self._set_status."""
 
     def _check_ffmpeg(self) -> None:
         try:

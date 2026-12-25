@@ -75,9 +75,10 @@ class MediaMixin:
 
     def _validate_files_async(self, paths: list[str]) -> None:
         """Probe each newly added file in a background thread pool; mark invalid
-        ones and clear the mark from any that now open. Each probe spawns an ffmpeg process (~50-150 ms), so adding many
-        files serially is slow — fan them out across a small pool. Stops promptly
-        if _validation_stop is set (e.g. when render begins)."""
+        ones and clear the mark from any that now open. Each probe spawns an
+        ffmpeg process (~50-150 ms), so adding many files serially is slow — fan
+        them out across a small pool. Stops promptly if _validation_stop is set
+        (e.g. when render begins)."""
         self._validation_stop.clear()
 
         def _run():
@@ -106,20 +107,27 @@ class MediaMixin:
                     fut.result()
             finally:
                 ex.shutdown(wait=True, cancel_futures=True)
-            if not self._validation_stop.is_set():
-                n   = len(self.media_files)
-                inv = sum(1 for p in self.media_files if p in self._invalid_files)
-                if inv:
-                    msg = f"Ready — {n} file(s) added, {inv} invalid (will be skipped)."
-                else:
-                    msg = f"Ready — {n} file(s) added and validated."
-                self.after(0, lambda m=msg: self._set_status(m))
+            # Queued behind every probe's _set_file_valid, so it counts them all.
+            self.after(0, self._show_validation_summary)
         threading.Thread(target=_run, daemon=True).start()
+
+    def _show_validation_summary(self) -> None:
+        if self._validation_stop.is_set():
+            return
+        n   = len(self.media_files)
+        inv = sum(1 for p in self.media_files if p in self._invalid_files)
+        if inv:
+            self._set_status(f"Ready — {n} file(s) added, {inv} invalid (will be skipped).")
+        else:
+            self._set_status(f"Ready — {n} file(s) added and validated.")
 
     def _set_file_valid(self, path: str, ok: bool) -> None:
         """Record a probe result, redrawing only if it changed the file's mark.
-        Runs on the main thread, so it can't race with the file being removed."""
-        if path not in self.media_files or ok == (path not in self._invalid_files):
+        Runs on the main thread, so it can't race with the file being removed.
+        A file that was cut still counts, since Paste doesn't check it again."""
+        if path not in self.media_files and path not in self._media_clipboard:
+            return
+        if ok == (path not in self._invalid_files):
             return
         if ok:
             self._invalid_files.discard(path)

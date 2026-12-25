@@ -96,6 +96,7 @@ tests/
   test_ffmpeg_utils.py — encoder arguments and probe caching
   test_media.py        — list reordering, removal and invalid-file marks
   test_audio_crossfade.py — transition audio keeps its full length
+  test_cancel.py       — cancelling stops cleanly before the output file
   test_imports.py      — non-GUI modules import without tkinter
 ```
 

@@ -4,6 +4,7 @@ when it isn't installed; no window is ever created."""
 
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -116,6 +117,52 @@ class FileStateTest(unittest.TestCase):
         app = FakeApp("a")
         app._set_file_valid("gone", False)
         self.assertNotIn("gone", app._invalid_files)
+
+
+class ValidatingApp(FakeApp):
+    """Queues after() callbacks, as Tk does, until the test drains them."""
+
+    def __init__(self, files, on_probe=lambda: None):
+        super().__init__(files)
+        self._invalid_files = set()
+        self._validation_stop = threading.Event()
+        self._on_probe = on_probe
+        self.queue, self.statuses = [], []
+
+    def after(self, _ms, fn):
+        self.queue.append(fn)
+
+    def _set_status(self, msg):
+        self.statuses.append(msg)
+
+    def _probe_file(self, path):
+        self._on_probe()
+        return False
+
+    def validate(self):
+        self._validate_files_async(list(self.media_files))
+        for t in threading.enumerate():
+            if t is not threading.current_thread():
+                t.join(5)
+        while self.queue:
+            self.queue.pop(0)()
+
+
+class ValidationTest(unittest.TestCase):
+    def test_summary_counts_files_marked_by_the_last_probes(self):
+        app = ValidatingApp("ab")
+        app.validate()
+        self.assertEqual(app._invalid_files, {"a", "b"})
+        self.assertIn("2 invalid", app.statuses[-1])
+
+    def test_file_cut_while_being_probed_is_still_marked(self):
+        def cut():
+            app._listbox.sel = [0]
+            app._cut_selected()
+        app = ValidatingApp("a", on_probe=cut)
+        app.validate()
+        app._paste_clipboard()
+        self.assertEqual((app.media_files, app._invalid_files), (["a"], {"a"}))
 
 
 if __name__ == "__main__":

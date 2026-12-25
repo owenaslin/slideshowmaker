@@ -38,6 +38,11 @@ from .ffmpeg_utils import (
 # mp4 cannot hold pcm_s16le cleanly.
 _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 
+# The joined pieces leave tiny timestamp gaps in the assembled audio; this fills
+# them with silence. Filters that count samples would otherwise let the gaps add
+# up and end the mix early, and -shortest would then cut the video to match.
+_FILL_AUDIO_GAPS = "aresample=async=1:first_pts=0"
+
 
 def _audio_crossfade(dur: float) -> str:
     """Filtergraph blending [0:a] into [1:a] over their whole `dur` seconds.
@@ -155,6 +160,9 @@ class RenderMixin:
         ).start()
 
     def _cancel_render(self) -> None:
+        """Ask the running render to stop. Create and editing stay locked until
+        its thread has ended (_on_render_complete), so a new render can never
+        overlap the old one."""
         self._rendering = False
         # Terminate every running ffmpeg. _rendering was cleared first, so a
         # worker that starts one after this loop kills it itself (see
@@ -165,11 +173,8 @@ class RenderMixin:
                     proc.terminate()
                 except Exception:
                     pass
-        self._set_busy(False)
-        self._set_status("Cancelled.")
-        self._render_btn.config(state="normal")
+        self._set_status("Cancelling…")
         self._cancel_btn.config(state="disabled")
-        self._set_editing_enabled(True)
 
     def _render_thread(self, files: list[str], title_image: str | None, title_dur: float) -> None:
         error: str | None = None
@@ -374,6 +379,8 @@ class RenderMixin:
             # one place that pays the decode cost.
             if has_music:
                 for m in self.music_files:
+                    if not self._rendering:
+                        return
                     cached_audio_duration(m)
 
             # Per-clip encoded durations, shared by the encode pass (below) and
@@ -723,6 +730,8 @@ class RenderMixin:
             # ----------------------------------------------------------
             if has_music:
                 audio_path, audio_tmp_to_delete = self._prepare_audio(self.music_files)
+                if not self._rendering:
+                    return   # cancelled; don't touch the output file
                 self.after(0, lambda: self._set_status("Mixing audio…"))
                 loop_args = ["-stream_loop", "-1"] if self.loop_music.get() else []
 
@@ -758,10 +767,7 @@ class RenderMixin:
                     fade_st  = max(0.0, audio_end - fade_dur)
 
                 mix_label = "[mix]" if fade_out else "[a]"
-                # The joined pieces leave tiny timestamp gaps in the video's audio.
-                # The filters below count samples, so unfilled gaps would add up
-                # and end the mix early, and -shortest would then cut the video.
-                fill = "[1:a]aresample=async=1:first_pts=0"
+                fill = f"[1:a]{_FILL_AUDIO_GAPS}"
                 if self.use_ducking.get() and not self.mute_videos.get():
                     # Duck music [0:a] when video audio [1:a] has sound, then mix them
                     filter_str = (f"{fill},asplit=2[va1][va2]; "
@@ -797,6 +803,7 @@ class RenderMixin:
                     "ffmpeg", "-y", "-i", tmp_video,
                     "-map", "0:v:0", "-map", "0:a:0",
                     "-c:v", "copy",
+                    "-af", _FILL_AUDIO_GAPS,
                     "-c:a", "aac", "-b:a", "192k",
                     output,
                 ]
@@ -871,13 +878,10 @@ class RenderMixin:
                 audio_out,
             ]
             self.after(0, lambda: self._set_busy(True))
-            result = subprocess.run(cmd, capture_output=True, timeout=600,
-                                    creationflags=SUBPROCESS_FLAGS)
-            if result.returncode != 0:
-                raise RuntimeError(
-                    "Failed to concatenate audio files.\n\n"
-                    + result.stderr.decode("utf-8", errors="replace")[-1000:]
-                )
+            self._run_tracked(cmd, None, "Failed to concatenate audio files.")
+        except Exception:
+            os.remove(audio_out)
+            raise
         finally:
             self.after(0, lambda: self._set_busy(False))
 
@@ -964,3 +968,5 @@ class RenderMixin:
             self._set_status(f"Done!  Saved to: {self.output_path.get()}")
             messagebox.showinfo("Slideshow Created!",
                                 f"Saved to:\n\n{self.output_path.get()}")
+        else:
+            self._set_status("Cancelled.")

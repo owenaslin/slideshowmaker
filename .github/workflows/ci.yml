@@ -23,6 +23,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # For the audio-crossfade test, which is skipped where ffmpeg is missing.
+      - name: Install ffmpeg
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
+
       - name: Run tests
         run: python -m unittest discover -s tests -v
 

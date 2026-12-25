@@ -1,4 +1,5 @@
-"""Transition pieces must carry exactly as much audio as video. Needs ffmpeg."""
+"""Transition pieces must carry exactly as much audio as video. Needs ffmpeg:
+skipped without it, unless REQUIRE_FFMPEG is set (as in CI), when it fails."""
 
 import os
 import shutil
@@ -11,7 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from slideshowmaker.rendering import _audio_crossfade
 
 
-@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+@unittest.skipUnless(shutil.which("ffmpeg") or os.environ.get("REQUIRE_FFMPEG"),
+                     "ffmpeg not installed")
 class AudioCrossfadeTest(unittest.TestCase):
     def test_inputs_as_long_as_the_fade_keep_full_length(self):
         for dur in (0.1, 1.0, 3.0):
