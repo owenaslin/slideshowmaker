@@ -10,7 +10,7 @@ from this file) keep working. Equivalent ways to run:
     python -m slideshowmaker
 
 Requirements:
-  - Python 3.8+  (standard library only)
+  - Python 3.9+  (standard library only)
   - ffmpeg installed and available in PATH
     Windows: winget install ffmpeg
     macOS:   brew install ffmpeg

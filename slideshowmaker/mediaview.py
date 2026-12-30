@@ -7,6 +7,8 @@ media / preview mixins drive it almost unchanged. Indices are positions in
 `host.media_files`; an active filter only changes what's *shown*.
 """
 
+from __future__ import annotations
+
 import os
 import queue
 import subprocess
@@ -18,7 +20,7 @@ from pathlib import Path
 
 from . import theme
 from .theme import (
-    DARK_BG, CARD_BG, INPUT_BG, ACCENT, ACCENT_SOFT, ACCENT_SOFT_BORDER,
+    DARK_BG, CARD_BG, ACCENT, ACCENT_SOFT, ACCENT_SOFT_BORDER,
     TEXT_BODY, TEXT_FAINT, BORDER, BADGE_VIDEO,
 )
 from .constants import VIDEO_EXTS, SUBPROCESS_FLAGS
@@ -375,8 +377,7 @@ class MediaView(tk.Frame):
                 cell["frame"].grid(row=n // cols, column=n % cols,
                                    padx=self._px(_GAP) // 2, pady=self._px(_GAP) // 2,
                                    sticky="nsew")
-                cell["num"].config(text=f"{files.index(path) + 1:02d}")
-                cell["style"](path in self._sel)
+                self._update_cell(path, cell, files)
         else:
             for path in visible:
                 cell = self._cells.get(path)
@@ -387,10 +388,19 @@ class MediaView(tk.Frame):
                 if not cell:
                     continue
                 cell["frame"].pack(fill="x", pady=1)
-                cell["num"].config(text=f"{files.index(path) + 1:02d}")
-                cell["style"](path in self._sel)
+                self._update_cell(path, cell, files)
         self.update_idletasks()
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+
+    def _update_cell(self, path, cell, files):
+        cell["num"].config(text=f"{files.index(path) + 1:02d}")
+        cell["style"](path in self._sel)
+        # Validation finishes after the cells are built, so the mark can change.
+        invalid = path in self.host._invalid_files
+        if invalid != cell["invalid"]:
+            cell["invalid"] = invalid
+            cell["mark"](invalid)
+            self._show_thumb(cell["img"], path, *cell["size"], invalid)
 
     def _meta(self, path):
         p = Path(path)
@@ -446,7 +456,7 @@ class MediaView(tk.Frame):
             self._grid_card(grid, path, n // cols, n % cols)
 
     def _grid_card(self, parent, path, row, col):
-        p, is_video, invalid, size_str = self._meta(path)
+        p, is_video, invalid, _ = self._meta(path)
         idx = self._index(path)
         tw, th = self._px(_CARD_W), self._px(int(_CARD_W * 0.7))
 
@@ -463,9 +473,7 @@ class MediaView(tk.Frame):
         img_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
         badge_txt = "MOV" if is_video else "IMG"
-        badge = tk.Label(thumb, text=("[!]" if invalid else badge_txt),
-                         font=theme.font(8, "bold", mono=True),
-                         bg="#000000", fg="#ff8844" if invalid else "white")
+        badge = tk.Label(thumb, font=theme.font(8, "bold", mono=True), bg="#000000")
         badge.place(x=self._px(6), y=self._px(6))
         num = tk.Label(thumb, text=f"{(idx or 0)+1:02d}", font=theme.font(8, mono=True),
                        bg=_THUMB_BG, fg="#c9cad4")
@@ -477,8 +485,7 @@ class MediaView(tk.Frame):
 
         name = self._truncate(p.name, _CARD_W - 10)
         name_lbl = tk.Label(card, text=name, font=theme.font(9, mono=True),
-                            bg=CARD_BG, fg="#9aa0aa" if invalid else "#c2c3ce",
-                            anchor="w", padx=self._px(9), pady=self._px(6))
+                            bg=CARD_BG, anchor="w", padx=self._px(9), pady=self._px(6))
         name_lbl.pack(fill="x")
 
         def style(sel):
@@ -486,8 +493,15 @@ class MediaView(tk.Frame):
             card.config(bg=ACCENT_SOFT if sel else CARD_BG)
             name_lbl.config(bg=ACCENT_SOFT if sel else CARD_BG)
 
+        def mark(bad):
+            badge.config(text="[!]" if bad else badge_txt,
+                         fg="#ff8844" if bad else "white")
+            name_lbl.config(fg="#9aa0aa" if bad else "#c2c3ce")
+
         self._cells[path] = {"frame": outer, "style": style, "num": num,
-                            "img": img_lbl, "size": (tw, th)}
+                            "img": img_lbl, "size": (tw, th),
+                            "mark": mark, "invalid": invalid}
+        mark(invalid)
         style(path in self._sel)
         self._bind_item([outer, card, thumb, img_lbl, name_lbl, badge, num], path)
         self._show_thumb(img_lbl, path, tw, th, invalid)
@@ -523,9 +537,7 @@ class MediaView(tk.Frame):
             tk.Label(thumb, text="▶", font=theme.font(7, mono=True),
                      bg=_THUMB_BG, fg="white").place(relx=0.5, rely=0.5, anchor="center")
 
-        name = tk.Label(inner, text=("[!] " if invalid else "") + p.name,
-                        font=theme.font(10, mono=True), bg=DARK_BG,
-                        fg="#ff8844" if invalid else TEXT_BODY, anchor="w")
+        name = tk.Label(inner, font=theme.font(10, mono=True), bg=DARK_BG, anchor="w")
         name.pack(side="left", fill="x", expand=True, padx=self._px(12))
 
         size = tk.Label(inner, text=size_str, width=8, anchor="e",
@@ -544,8 +556,14 @@ class MediaView(tk.Frame):
             for w in (inner, num, name, size, badge):
                 w.config(bg=bg)
 
+        def mark(bad):
+            name.config(text=("[!] " if bad else "") + p.name,
+                        fg="#ff8844" if bad else TEXT_BODY)
+
         self._cells[path] = {"frame": row, "style": style, "num": num,
-                            "img": img_lbl, "size": (mw, mh)}
+                            "img": img_lbl, "size": (mw, mh),
+                            "mark": mark, "invalid": invalid}
+        mark(invalid)
         style(path in self._sel)
         self._bind_item(targets, path)
         self._show_thumb(img_lbl, path, mw, mh, invalid)

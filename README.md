@@ -94,8 +94,25 @@ slideshowmaker/
   constants.py    — file types, resolutions, config
   theme.py        — dark-theme colour tokens
   widgets.py      — reusable UI components
+  helpers.py      — small shared pure functions
 tests/
-  test_timing.py  — unit tests for clip timing and fit-to-music logic
+  test_timing.py       — clip timing, fit-to-music and playlist length
+  test_ffmpeg_utils.py — encoder arguments and probe caching
+  test_media.py        — list reordering, removal and invalid-file marks
+  test_photo_pipeline.py — photo, clip and transition pieces, and full renders
+  test_render_length.py — finished videos match their timeline's length
+  test_cancel.py       — cancelling stops cleanly before the output file
+  test_imports.py      — non-GUI modules import without tkinter
+```
+
+## Development
+
+The tests need only the standard library: no tkinter or display. The
+photo-pipeline and render-length tests also need ffmpeg and are skipped without it.
+
+```bash
+python -m unittest discover -s tests
+pip install -e ".[dev]" && ruff check .
 ```
 
 ---

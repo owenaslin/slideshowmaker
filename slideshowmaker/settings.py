@@ -1,11 +1,14 @@
 """Settings-panel callbacks: duration controls, estimate, output/title pickers."""
 
+from __future__ import annotations
+
 import tkinter as tk
 from tkinter import filedialog
 from pathlib import Path
 
 from .constants import IMAGE_EXTS, VIDEO_EXTS
-from .theme import TEXT, GREEN
+from .helpers import ext_pattern
+from .theme import TEXT
 
 
 class SettingsMixin:
@@ -167,10 +170,9 @@ class SettingsMixin:
         self._sum_est.config(text=est_str)
 
     def _browse_title_image(self) -> None:
-        img_ext = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
         path = filedialog.askopenfilename(
             title="Select Title Image",
-            filetypes=[("Images", img_ext), ("All files", "*.*")],
+            filetypes=[("Images", ext_pattern(IMAGE_EXTS)), ("All files", "*.*")],
         )
         if path:
             self.title_image_path.set(path)

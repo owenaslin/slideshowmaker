@@ -1,7 +1,10 @@
 """First-run ffmpeg presence check and optional auto-download (Windows)."""
 
+from __future__ import annotations
+
 import os
 import subprocess
+import sys
 import threading
 from tkinter import messagebox
 
@@ -9,15 +12,28 @@ from .constants import SUBPROCESS_FLAGS
 
 
 class FfmpegSetupMixin:
-    """Checks for ffmpeg on startup and offers to download a static build if
-    it's missing. Expects the host to provide self._set_status."""
+    """Checks for ffmpeg on startup. If it's missing, offers to download a static
+    build on Windows, or explains how to install it elsewhere. Expects the host
+    to provide self._set_status."""
 
     def _check_ffmpeg(self) -> None:
         try:
             subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True,
                            timeout=10, creationflags=SUBPROCESS_FLAGS)
         except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-            if messagebox.askyesno(
+            if sys.platform != "win32":
+                # The download below is a Windows build, so don't offer it here.
+                how = ("Install it with Homebrew:\n\n    brew install ffmpeg"
+                       if sys.platform == "darwin" else
+                       "Install it with your package manager, for example:\n\n"
+                       "    sudo apt install ffmpeg")
+                messagebox.showwarning(
+                    "ffmpeg Not Found",
+                    "ffmpeg was not found in your system PATH.\n\n"
+                    "ffmpeg is required to process videos and generate slideshows.\n\n"
+                    f"{how}\n\nThen restart the app.")
+                self._set_status("Ready — Note: ffmpeg is missing.")
+            elif messagebox.askyesno(
                 "ffmpeg Not Found",
                 "ffmpeg was not found in your system PATH.\n\n"
                 "ffmpeg is required to process videos and generate slideshows.\n\n"

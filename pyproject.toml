@@ -6,6 +6,9 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 
+[project.optional-dependencies]
+dev = ["ruff"]
+
 [project.scripts]
 slideshowmaker = "slideshowmaker.__main__:main"
 
@@ -13,3 +16,18 @@ slideshowmaker = "slideshowmaker.__main__:main"
 Homepage = "https://github.com/owenaslin/slideshowmaker"
 "Bug Tracker" = "https://github.com/owenaslin/slideshowmaker/issues"
 Changelog = "https://github.com/owenaslin/slideshowmaker/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["slideshowmaker"]
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+# Real errors only, plus FA102: "X | None" annotations need the __future__
+# import, or the module fails to import on Python 3.9.
+select = ["E4", "E7", "E9", "F", "FA102"]

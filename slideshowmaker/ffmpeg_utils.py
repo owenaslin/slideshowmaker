@@ -1,5 +1,7 @@
 """ffmpeg/ffprobe discovery and lightweight media probing helpers."""
 
+from __future__ import annotations
+
 import os
 import re
 import sys

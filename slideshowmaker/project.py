@@ -2,6 +2,8 @@
 to a JSON file so a slideshow can be set aside and resumed — adding more
 images or videos — later."""
 
+from __future__ import annotations
+
 import json
 import tkinter as tk
 from tkinter import filedialog, messagebox
