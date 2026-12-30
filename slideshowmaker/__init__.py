@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .app import SlideshowMaker
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = ["SlideshowMaker"]
 
 
