@@ -102,7 +102,7 @@ class CancelTest(unittest.TestCase):
         self.check("tmp_video")
 
     def test_while_preparing_the_playlist(self):
-        self.check(".m4a")
+        self.check(".mka")
 
 
 if __name__ == "__main__":
