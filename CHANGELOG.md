@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - Slideshows with music and transitions no longer lose their ending, and videos'
   own sound no longer drops out during transitions
+- Long slideshows are now exactly as long as their timeline. Each join added about
+  0.02 s, so with a few hundred photos the music faded out seconds before the end
 - The app now starts on Python 3.9, as documented; it previously crashed on import
 - Invalid files are marked in the media list as soon as validation finds them, and
   the mark clears if the file is readable when re-added

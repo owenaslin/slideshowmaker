@@ -96,6 +96,7 @@ tests/
   test_ffmpeg_utils.py — encoder arguments and probe caching
   test_media.py        — list reordering, removal and invalid-file marks
   test_audio_crossfade.py — transition audio keeps its full length
+  test_render_length.py — finished videos match their timeline's length
   test_cancel.py       — cancelling stops cleanly before the output file
   test_imports.py      — non-GUI modules import without tkinter
 ```
@@ -103,7 +104,7 @@ tests/
 ## Development
 
 The tests need only the standard library: no tkinter or display. The
-audio-crossfade test also needs ffmpeg and is skipped without it.
+audio-crossfade and render-length tests also need ffmpeg and are skipped without it.
 
 ```bash
 python -m unittest discover -s tests

@@ -44,17 +44,34 @@ _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 _FILL_AUDIO_GAPS = "aresample=async=1:first_pts=0"
 
 
+def _exact_audio(dur: float) -> str:
+    """Audio filters that make a piece's sound start at 0 and last exactly `dur`.
+
+    Seeking into a clip lands on the next audio packet, so the sound comes out
+    starting ~20ms late and running past the video. The next piece would then
+    wait for it: unnoticeable once, but seconds of drift over hundreds of joins,
+    leaving the music finished before the slideshow is."""
+    return f"{_FILL_AUDIO_GAPS},apad,atrim=duration={dur:.6f}"
+
+
+def _concat_entry(path: str, dur: float | None = None) -> str:
+    """One file for the concat demuxer's list. Give `dur` to start the next file
+    exactly that much later, instead of after this one's longest stream."""
+    entry = "file '{}'\n".format(path.replace("\\", "/"))
+    return entry if dur is None else f"{entry}duration {dur:.6f}\n"
+
+
 def _audio_crossfade(dur: float) -> str:
     """Filtergraph blending [0:a] into [1:a] over their whole `dur` seconds.
 
     Not acrossfade: given inputs no longer than the fade itself, as transition
     pieces are, it outputs no audio at all. That silences every transition, and
     the ducking filter (which counts samples, not timestamps) then ends early,
-    so -shortest cuts the end off the video. apad/atrim pin the exact length."""
-    return (f"[0:a]afade=t=out:st=0:d={dur:.3f}[a_out];"
-            f"[1:a]afade=t=in:st=0:d={dur:.3f}[a_in];"
-            f"[a_out][a_in]amix=inputs=2:duration=longest:normalize=0,"
-            f"apad,atrim=duration={dur:.3f}[a]")
+    so -shortest cuts the end off the video."""
+    exact = _exact_audio(dur)
+    return (f"[0:a]{exact},afade=t=out:st=0:d={dur:.3f}[a_out];"
+            f"[1:a]{exact},afade=t=in:st=0:d={dur:.3f}[a_in];"
+            f"[a_out][a_in]amix=inputs=2:duration=longest:normalize=0[a]")
 
 
 class RenderMixin:
@@ -573,9 +590,13 @@ class RenderMixin:
                     encoding="utf-8", newline="\n",
                 ) as f:
                     clips_concat_path = f.name
-                    for clip in ready_clips:
-                        safe = clip.replace("\\", "/")
-                        f.write(f"file '{safe}'\n")
+                    for clip, (path, dur) in zip(clips, all_inputs):
+                        if clip:
+                            # A photo is rounded up to whole frames and audio
+                            # packets, so say how long it's really meant to be.
+                            # A video is as long as it is.
+                            photo = Path(path).suffix.lower() in IMAGE_EXTS
+                            f.write(_concat_entry(clip, dur if photo else None))
 
                 concat_cmd = [
                     "ffmpeg", "-y",
@@ -599,7 +620,7 @@ class RenderMixin:
                 # which uses no filtergraph at all. Every graph touches only
                 # ~t_dur of video, so peak memory is flat for any slideshow length.
                 #
-                # The body extraction is a pure -c copy (no re-encode): phase 1
+                # The body extraction copies the video (no re-encode): phase 1
                 # encoded these clips all-intra, so the interior cut lands on
                 # keyframes and the body costs only a remux. Only the ~t_dur
                 # transition pieces re-encode.
@@ -621,14 +642,15 @@ class RenderMixin:
                 fps_s  = str(fps)
                 eps    = 0.5 / float(fps)        # sub-frame slack
                 jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
-                piece_order: list[str] = []                     # out_names in order
+                piece_order: list[tuple[str, float]] = []       # (out_name, dur) in order
 
                 for i in range(n):
                     # Body = clip interior, with the transition overlap trimmed
-                    # off whichever end(s) participate in a crossfade. Pure remux
-                    # (-c copy): the all-intra clips let the cut land on keyframes,
-                    # so the body never re-encodes. -ss before -i for keyframe-
-                    # accurate input seeking; -t after -i bounds the output.
+                    # off whichever end(s) participate in a crossfade. The video is
+                    # copied: the all-intra clips let the cut land on keyframes, so
+                    # it never re-encodes. The sound is trimmed to the same length.
+                    # -ss before -i for keyframe-accurate input seeking; -t after
+                    # -i bounds the output.
                     start    = 0.0 if i == 0 else t_dur
                     end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
                     body_dur = end - start
@@ -638,9 +660,10 @@ class RenderMixin:
                             "ffmpeg", "-y",
                             "-ss", f"{start:.3f}", "-i", clip_names[i],
                             "-t", f"{body_dur:.3f}",
-                            "-map", "0", "-c", "copy", out,
+                            "-map", "0", "-c:v", "copy",
+                            "-af", _exact_audio(body_dur), *_INTERMEDIATE_AUDIO, out,
                         ]))
-                        piece_order.append(out)
+                        piece_order.append((out, body_dur))
 
                     if i < n - 1:
                         # Transition = crossfade of clip i's tail with clip i+1's
@@ -659,7 +682,7 @@ class RenderMixin:
                             *enc, *_INTERMEDIATE_AUDIO,
                             "-threads", str(tpt), out,
                         ]))
-                        piece_order.append(out)
+                        piece_order.append((out, t_dur))
 
                 total_jobs = len(jobs)
                 self.after(0, lambda k=n: self._set_status(
@@ -708,9 +731,8 @@ class RenderMixin:
                     encoding="utf-8", newline="\n",
                 ) as f:
                     clips_concat_path = f.name
-                    for name in piece_order:
-                        safe = os.path.join(tmpdir, name).replace("\\", "/")
-                        f.write(f"file '{safe}'\n")
+                    for name, dur in piece_order:
+                        f.write(_concat_entry(os.path.join(tmpdir, name), dur))
                 concat_cmd = [
                     "ffmpeg", "-y",
                     "-f", "concat", "-safe", "0", "-i", clips_concat_path,
