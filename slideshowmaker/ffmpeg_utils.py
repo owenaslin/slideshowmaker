@@ -9,7 +9,7 @@ import glob as _glob
 import subprocess
 import threading
 
-from .constants import SUBPROCESS_FLAGS
+from .constants import HEIC_EXTS, HEIC_GRID, SUBPROCESS_FLAGS
 
 
 def find_and_patch_ffmpeg_path() -> None:
@@ -107,6 +107,27 @@ def ffprobe_has_audio(path: str) -> bool:
         return "audio" in r.stdout
     except Exception:
         return False
+
+
+def make_thumbnail(path: str, w: int, h: int, out: str) -> bool:
+    """Write the first frame of a photo or video to `out`, filling w x h.
+    Returns whether it worked."""
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+    attempts = [["-vf", vf]]
+    if os.path.splitext(path)[1].lower() in HEIC_EXTS:
+        # A tiled photo can't be read with -vf; one that isn't tiled has no grid.
+        attempts.insert(0, ["-filter_complex", f"[{HEIC_GRID}]{vf}[v]", "-map", "[v]"])
+    for args in attempts:
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-i", path, *args, "-frames:v", "1", "-f", "image2", out],
+                capture_output=True, timeout=20, creationflags=SUBPROCESS_FLAGS,
+            )
+            if r.returncode == 0 and os.path.getsize(out) > 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return False
 
 
 # ---------------------------------------------------------------------------

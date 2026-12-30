@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
 
-from .constants import VIDEO_EXTS, SUBPROCESS_FLAGS
+from .constants import VIDEO_EXTS
+from .ffmpeg_utils import make_thumbnail
 
 
 class PreviewMixin:
@@ -63,20 +63,7 @@ class PreviewMixin:
             tmp = _f.name
         try:
             iw, ih = self._inspect_dims()
-            cmd = [
-                "ffmpeg", "-y",
-                "-i", path,
-                "-vf", (
-                    f"scale={iw}:{ih}:force_original_aspect_ratio=increase,"
-                    f"crop={iw}:{ih}"
-                ),
-                "-frames:v", "1",
-                "-f", "image2", tmp,
-            ]
-            result = subprocess.run(cmd, capture_output=True, timeout=20,
-                                    creationflags=SUBPROCESS_FLAGS)
-
-            if result.returncode == 0 and os.path.exists(tmp):
+            if make_thumbnail(path, iw, ih, tmp):
                 # Must create PhotoImage on main thread; schedule it
                 # (_apply_preview deletes tmp when done).
                 self.after(0, lambda t=tmp, p=path: self._apply_preview(t, p))

@@ -100,6 +100,7 @@ tests/
   test_ffmpeg_utils.py — encoder arguments and probe caching
   test_media.py        — list reordering, removal and invalid-file marks
   test_photo_pipeline.py — photo, clip and transition pieces, and full renders
+  test_thumbnails.py   — thumbnails show the whole photo, tiled HEIC included
   test_render_length.py — finished videos match their timeline's length
   test_cancel.py       — cancelling stops cleanly before the output file
   test_imports.py      — non-GUI modules import without tkinter
