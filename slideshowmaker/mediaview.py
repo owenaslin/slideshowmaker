@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import queue
-import subprocess
 import tempfile
 import threading
 import tkinter as tk
@@ -23,7 +22,8 @@ from .theme import (
     DARK_BG, CARD_BG, ACCENT, ACCENT_SOFT, ACCENT_SOFT_BORDER,
     TEXT_BODY, TEXT_FAINT, BORDER, BADGE_VIDEO,
 )
-from .constants import VIDEO_EXTS, SUBPROCESS_FLAGS
+from .constants import VIDEO_EXTS
+from .ffmpeg_utils import make_thumbnail
 
 _GAP = 12          # gap between grid cards (logical px)
 _CARD_W = 150      # grid card width (logical px)
@@ -58,15 +58,7 @@ class _ThumbWorker:
             try:
                 with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as f:
                     tmp = f.name
-                cmd = [
-                    "ffmpeg", "-y", "-i", path,
-                    "-vf", (f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-                            f"crop={w}:{h}"),
-                    "-frames:v", "1", "-f", "image2", tmp,
-                ]
-                r = subprocess.run(cmd, capture_output=True, timeout=20,
-                                   creationflags=SUBPROCESS_FLAGS)
-                ok = r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0
+                ok = make_thumbnail(path, w, h, tmp)
             except Exception:
                 ok = False
             if ok:

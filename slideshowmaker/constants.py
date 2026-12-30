@@ -12,6 +12,10 @@ IMAGE_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp",
     ".webp", ".tiff", ".tif", ".heic", ".heif",
 }
+# iPhones and some other phones store a HEIC photo as a grid of 512px tiles, which
+# ffmpeg exposes as a "stream group". Reading 0:v:0 would yield a single tile.
+HEIC_EXTS = {".heic", ".heif"}
+HEIC_GRID = "0:g:0"
 VIDEO_EXTS = {
     ".mp4", ".mov", ".avi", ".mkv", ".wmv",
     ".m4v", ".flv", ".webm", ".ts", ".mts",

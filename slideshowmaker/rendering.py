@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from .constants import RES_VALUES, IMAGE_EXTS, SUBPROCESS_FLAGS
+from .constants import RES_VALUES, IMAGE_EXTS, HEIC_EXTS, HEIC_GRID, SUBPROCESS_FLAGS
 from .ffmpeg_utils import (
     cached_duration,
     cached_has_audio,
@@ -66,12 +66,6 @@ def _concat_entry(path: str, dur: float | None = None) -> str:
 # is retried in software (see _run_video) rather than leaving damaged frames.
 HW_DECODE_ARGS = (["-hwaccel", "d3d11va", "-max_error_rate", "0"]
                   if sys.platform == "win32" else [])
-
-
-# iPhones and some other phones store a HEIC photo as a grid of 512px tiles, which
-# ffmpeg exposes as a "stream group". Reading 0:v:0 would yield a single tile.
-HEIC_GRID = "0:g:0"
-HEIC_EXTS = {".heic", ".heif"}
 
 
 def _frame_count(dur: float, fps: float) -> int:

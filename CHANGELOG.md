@@ -25,7 +25,8 @@ All notable changes to this project will be documented in this file.
 - Checkboxes scale with the display's DPI
 - On macOS and Linux, a missing ffmpeg shows install instructions instead of
   offering a Windows download
-- GIF and HEIC photos now render, including iPhone photos stored as tiles
+- GIF and HEIC photos now render, including iPhone photos stored as tiles, which
+  also get thumbnails
 
 ## [1.0.0] - 2026-06-21
 
