@@ -36,6 +36,109 @@ from .ffmpeg_utils import (
 _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 
 
+# ---------------------------------------------------------------------------
+# Still photos. Decoding and scaling a 12-48 MP photo costs far more than
+# encoding a motionless 1080p frame, so a photo must go through the decoder and
+# the scale/blur/caption filters exactly ONCE and then be repeated at output
+# size. (`-loop 1 -i photo` does the opposite: it re-reads, re-decodes and
+# re-filters the full-size file for every output frame.)
+# ---------------------------------------------------------------------------
+
+def _frame_count(dur: float, fps: float) -> int:
+    """Whole frames that fit in `dur` (at least one). Rounds down so the video
+    never outlasts the piece's audio: the concat demuxer advances by the longer
+    stream, so rounding up would stretch the timeline a little at every join."""
+    return max(1, int(dur * fps + 1e-6))
+
+
+def _hold_filter(dur: float, fps) -> str:
+    """Filter chain that repeats a single frame for `dur` seconds."""
+    return (f"loop=loop={_frame_count(dur, float(fps)) - 1}:size=1:start=0,"
+            f"settb=1/{fps},setpts=N,fps={fps}")
+
+
+def _silence_input(dur: float) -> list[str]:
+    return ["-f", "lavfi", "-t", f"{dur:.3f}",
+            "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+
+
+def _photo_cmd(path: str, vf: str, fps, body_dur: float, enc: list[str],
+               threads: int, body_out: str, still_out: str | None) -> list[str]:
+    """Encode a photo's `body_dur` seconds of screen time to `body_out`.
+
+    `still_out`, when given, also receives the finished frame losslessly, for
+    the transition pieces on either side to use as their source."""
+    # trim keeps only the first frame of an animated GIF/WEBP.
+    graph = f"[0:v:0]trim=end_frame=1,{vf}"
+    still_args: list[str] = []
+    if still_out:
+        graph += ",split[still][s];[s]"
+        still_args = ["-map", "[still]", "-c:v", "ffv1", still_out]
+    else:
+        graph += ","
+    graph += f"{_hold_filter(body_dur, fps)}[v]"
+    return [
+        "ffmpeg", "-y", "-i", path, *_silence_input(body_dur),
+        "-filter_complex", graph,
+        *still_args,
+        "-map", "[v]", "-map", "1:a:0",
+        *enc, *_INTERMEDIATE_AUDIO,
+        "-threads", str(threads), body_out,
+    ]
+
+
+def _transition_cmd(a: str, a_start: float | None, b: str, b_is_still: bool,
+                    trans_name: str, t_dur: float, fps, enc: list[str],
+                    threads: int, out: str) -> list[str]:
+    """Blend the end of `a` into the start of `b` over `t_dur` seconds.
+
+    Each side is either a saved still (a_start None / b_is_still True), held for
+    t_dur over silence, or an encoded video clip carrying its own audio."""
+    inputs: list[str] = []
+    chains: list[str] = []
+    audio:  list[str] = []
+    count = 0
+    for label, src, start in (("va", a, a_start), ("vb", b, None if b_is_still else 0.0)):
+        if start is None:
+            inputs += ["-i", src]
+            chains.append(f"[{count}:v]{_hold_filter(t_dur, fps)}[{label}]")
+            audio.append("")
+        else:
+            inputs += ["-ss", f"{start:.3f}", "-t", f"{t_dur:.3f}", "-i", src]
+            chains.append(f"[{count}:v]fps={fps}[{label}]")
+            audio.append(f"[{count}:a]")
+        count += 1
+
+    chains.append(f"[va][vb]xfade=transition={trans_name}:"
+                  f"duration={t_dur:.3f}:offset=0,fps={fps},format=yuv420p[v]")
+    if any(audio):
+        for k in (0, 1):
+            if not audio[k]:
+                inputs += _silence_input(t_dur)
+                audio[k] = f"[{count}:a]"
+                count += 1
+        # Not acrossfade: given inputs exactly as long as the fade it can emit
+        # no samples at all, leaving a hole in the timeline that later makes the
+        # music mix (-shortest) cut the end off the slideshow. apad+atrim pin
+        # the length even if a clip's own audio runs out early.
+        d = f"{t_dur:.3f}"
+        chains.append(f"{audio[0]}afade=t=out:st=0:d={d}[aa]")
+        chains.append(f"{audio[1]}afade=t=in:st=0:d={d}[ab]")
+        chains.append(f"[aa][ab]amix=inputs=2:duration=longest:normalize=0,"
+                      f"apad,atrim=end={d}[a]")
+        audio_map = "[a]"
+    else:
+        inputs += _silence_input(t_dur)
+        audio_map = f"{count}:a:0"
+    return [
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", ";".join(chains),
+        "-map", "[v]", "-map", audio_map,
+        *enc, *_INTERMEDIATE_AUDIO,
+        "-threads", str(threads), out,
+    ]
+
+
 class RenderMixin:
     """Drives the full render: validate inputs, encode clips in parallel, apply
     transitions (per-boundary xfade pieces stitched with the concat demuxer),
@@ -456,34 +559,31 @@ class RenderMixin:
                         f"fontfile='{font_esc}':fontsize=36:fontcolor=white:"
                         f"x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.4:boxborderw=10"
                     )
-                    vf = f"{vf_prefix},{drawtext_filter},fps={fps},format=yuv420p"
-                else:
-                    vf = f"{vf_prefix},fps={fps},format=yuv420p"
+                    vf_prefix += f",{drawtext_filter}"
+                if ext not in IMAGE_EXTS:   # a photo gets its rate when it is repeated
+                    vf_prefix += f",fps={fps}"
+                vf = f"{vf_prefix},format=yuv420p"
 
                 # Set command inputs and mapping (adding silent audio where necessary)
                 has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
                 enc = encoder_video_args(self._encoder, self._quality)
-                # With transitions, phase 2 trims the body out of this clip with a
+                # With transitions, phase 2 trims the body out of a video clip with a
                 # stream-copy (-c copy), which can only cut on keyframes. Encode
                 # every frame as a keyframe (all-intra, -g 1) so those cuts are
-                # frame-exact and the body never re-encodes. (Larger temp files,
-                # but they're deleted at the end.) The cut path stream-copy-concats
-                # whole clips, so it needs no all-intra.
+                # frame-exact and the body never re-encodes. The cut path stream-
+                # copy-concats whole clips, so it needs no all-intra. Photos never
+                # need it either: their body is encoded at its exact length here.
                 intra = ["-g", "1"] if transitions else []
 
                 if ext in IMAGE_EXTS:
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-loop", "1", "-t", f"{dur:.3f}",
-                        "-i", path,
-                        "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                        "-vf", vf,
-                        "-map", "0:v:0", "-map", "1:a:0",
-                        *enc, *intra,
-                        *_INTERMEDIATE_AUDIO,
-                        "-threads", str(tpt), clip,
-                    ]
+                    # Encode only the time the photo is fully on screen; the
+                    # overlap at each border is built in phase 2 from the still.
+                    borders = (1 if i > 0 else 0) + (1 if i < n - 1 else 0)
+                    still = (os.path.join(tmpdir, f"still_{i:05d}.mkv")
+                             if t_dur > 0 and borders else None)
+                    cmd = _photo_cmd(path, vf, fps, dur - borders * t_dur,
+                                     enc, tpt, clip, still)
                 else:
                     # Video clip
                     if has_audio:
@@ -607,12 +707,12 @@ class RenderMixin:
                 # long render aborts with -12 "Cannot allocate memory" — no matter
                 # how few inputs each graph has. So we never let one filtergraph
                 # span the timeline: render each transition as its own ~t_dur clip
-                # (two tiny inputs), stream-copy each clip's interior into a "body"
-                # clip, then stitch everything with the concat *demuxer* (-c copy),
+                # (two tiny inputs), stream-copy each video's interior into a "body"
+                # clip (a photo's clip already is its body), then stitch everything with the concat *demuxer* (-c copy),
                 # which uses no filtergraph at all. Every graph touches only
                 # ~t_dur of video, so peak memory is flat for any slideshow length.
                 #
-                # The body extraction is a pure -c copy (no re-encode): phase 1
+                # The video body extraction is a pure -c copy (no re-encode): phase 1
                 # encoded these clips all-intra, so the interior cut lands on
                 # keyframes and the body costs only a remux. Only the ~t_dur
                 # transition pieces re-encode.
@@ -625,13 +725,14 @@ class RenderMixin:
                 idx        = [i for i in range(len(clips)) if clips[i] is not None]
                 clip_names = [f"clip_{i:05d}.mkv" for i in idx]
                 clip_durs  = [durs[i] for i in idx]
+                is_photo   = [Path(all_inputs[i][0]).suffix.lower() in IMAGE_EXTS for i in idx]
+                stills     = [f"still_{i:05d}.mkv" for i in idx]
                 n          = len(clip_names)
 
                 ps = 75 if has_music else 85
                 pe = 85 if has_music else 95
 
                 enc    = encoder_video_args(self._encoder, self._quality)
-                fps_s  = str(fps)
                 eps    = 0.5 / float(fps)        # sub-frame slack
                 jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
                 piece_order: list[str] = []                     # out_names in order
@@ -645,7 +746,9 @@ class RenderMixin:
                     start    = 0.0 if i == 0 else t_dur
                     end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
                     body_dur = end - start
-                    if body_dur > eps:
+                    if is_photo[i]:
+                        piece_order.append(clip_names[i])
+                    elif body_dur > eps:
                         out = f"body_{i:05d}.mkv"
                         jobs.append((out, [
                             "ffmpeg", "-y",
@@ -660,18 +763,13 @@ class RenderMixin:
                         # head, over only t_dur seconds (two tiny inputs).
                         out     = f"trans_{i:05d}.mkv"
                         a_start = max(0.0, clip_durs[i] - t_dur)
-                        jobs.append((out, [
-                            "ffmpeg", "-y",
-                            "-ss", f"{a_start:.3f}", "-t", f"{t_dur:.3f}", "-i", clip_names[i],
-                            "-ss", "0", "-t", f"{t_dur:.3f}", "-i", clip_names[i + 1],
-                            "-filter_complex",
-                            (f"[0:v][1:v]xfade=transition={trans_name}:"
-                             f"duration={t_dur:.3f}:offset=0,fps={fps_s},format=yuv420p[v];"
-                             f"[0:a][1:a]acrossfade=duration={t_dur:.3f}[a]"),
-                            "-map", "[v]", "-map", "[a]",
-                            *enc, *_INTERMEDIATE_AUDIO,
-                            "-threads", str(tpt), out,
-                        ]))
+                        jobs.append((out, _transition_cmd(
+                            stills[i] if is_photo[i] else clip_names[i],
+                            None if is_photo[i] else a_start,
+                            stills[i + 1] if is_photo[i + 1] else clip_names[i + 1],
+                            is_photo[i + 1],
+                            trans_name, t_dur, fps, enc, tpt, out,
+                        )))
                         piece_order.append(out)
 
                 total_jobs = len(jobs)
@@ -836,7 +934,7 @@ class RenderMixin:
 
         self.after(0, lambda: self._set_status("Preparing audio playlist…"))
 
-        with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as _f:
+        with tempfile.NamedTemporaryFile(suffix=".mka", delete=False) as _f:
             audio_out = _f.name
 
         # Decode + resample every track to a common format, then join them. The
@@ -879,7 +977,9 @@ class RenderMixin:
                 "ffmpeg", "-y", *inputs,
                 "-filter_complex", filt,
                 "-map", "[a]",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                # PCM: the final mix encodes to AAC, so encoding here as well
+                # would only cost time and a generation of quality.
+                *_INTERMEDIATE_AUDIO,
                 audio_out,
             ]
             self.after(0, lambda: self._set_busy(True))

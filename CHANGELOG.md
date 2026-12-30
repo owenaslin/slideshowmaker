@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Much faster photo rendering: each photo is decoded, scaled and captioned once instead of once per output frame
+- Smaller output files when transitions are used: photo segments are no longer stored as all keyframes
+- Music playlists are joined losslessly before the final mix instead of being encoded twice
+
+### Fixed
+- Slideshows with transitions and music lost about one transition length per join from the end
+- Sound from video clips was missing during transitions
+- GIF photos failed to render
+
 ## [1.0.0] - 2026-06-21
 
 ### Added
