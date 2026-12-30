@@ -24,7 +24,7 @@ A desktop GUI for building MP4 video slideshows from your photos and videos, wit
 - Auto-fit photo duration to music length, or snap to BPM
 
 **Transitions**
-- Crossfade, Fade to Black, Cut, Zoom In, Zoom Out, Wipe Left, Wipe Right
+- Crossfade, Dip to Black, or None (Cut)
 - Adjustable transition duration
 
 **Output**
@@ -37,7 +37,9 @@ A desktop GUI for building MP4 video slideshows from your photos and videos, wit
 
 ## Download (Windows)
 
-Download `SlideshowMaker-<version>-windows.zip` from the [latest release](https://github.com/owenaslin/slideshowmaker/releases/latest), unzip, and run `SlideshowMaker.exe`. ffmpeg is bundled — nothing else to install.
+Download `SlideshowMaker-<version>-Setup.exe` from the [latest release](https://github.com/owenaslin/slideshowmaker/releases/latest) and run it. It installs for your user account only, so it doesn't need admin rights, and adds desktop and Start menu shortcuts. ffmpeg is bundled — nothing else to install.
+
+The installer isn't code-signed, so Windows may show a warning before it runs.
 
 ---
 
@@ -80,11 +82,13 @@ pyinstaller SlideshowMaker.spec
 ```
 slideshowmaker/
   app.py          — main window and UI layout
-  media.py        — media list, drag-reorder, cut/paste
+  media.py        — media list: add, remove, reorder, cut/paste
+  mediaview.py    — grid and list views, selection, drag-reorder
   music.py        — music playlist and BPM estimator
   preview.py      — thumbnail previews
   rendering.py    — ffmpeg encode pipeline
   ffmpeg_utils.py — encoder detection and probing
+  ffmpeg_setup.py — startup ffmpeg check, optional download (Windows)
   settings.py     — timing controls and output picker
   project.py      — save/load .ssproj project files
   constants.py    — file types, resolutions, config
