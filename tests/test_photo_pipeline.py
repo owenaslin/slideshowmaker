@@ -11,14 +11,87 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from slideshowmaker.rendering import _frame_count, _photo_cmd, _transition_cmd, _video_cmd
+from slideshowmaker import rendering
+from slideshowmaker.rendering import (
+    RenderMixin, _frame_count, _photo_cmd, _transition_cmd, _video_cmd,
+)
 
 ENC = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
 VF = "scale=160:90,format=yuv420p"
+
+
+class _Var:
+    def __init__(self, val):
+        self._v = val
+
+    def get(self):
+        return self._v
+
+    def set(self, v):
+        self._v = v
+
+
+class RenderApp(RenderMixin):
+    """RenderMixin with the app state a full render reads, and no window."""
+
+    def __init__(self, output="", music=()):
+        settings = dict(
+            output_path=output, fps="30", resolution="1280x720  (720p landscape)",
+            video_encoder="Software", video_quality="Fast", _prog_var=0,
+            transition_type="Crossfade", transition_dur=0.5, photo_dur=1.0,
+            sync_to_beat=False, fit_to_music=False, use_blur_bg=True,
+            mute_videos=False, use_ducking=True, loop_music=True,
+            fade_music_out=True, fade_music_dur=1.0,
+            crossfade_songs=True, crossfade_songs_dur=0.5,
+        )
+        for name, val in settings.items():
+            setattr(self, name, _Var(val))
+        self.music_files = list(music)
+        self.captions = {}
+        self._encoder = "libx264"
+        self._rendering = True
+        self._ffmpeg_procs = []
+        self._ffmpeg_proc = None
+        self._procs_lock = threading.Lock()
+
+    def after(self, _ms, fn):
+        fn()
+
+    def _set_status(self, _text):
+        pass
+
+    def _set_busy(self, _busy):
+        pass
+
+
+class HardwareDecodeTest(unittest.TestCase):
+    CMD = ["ffmpeg", "-y", "-i", "clip.mov", "out.mkv"]
+
+    def runs(self, encoder, exit_codes):
+        """The commands _run_video issues when they end with `exit_codes`."""
+        app = RenderApp()
+        app._encoder = encoder
+        results = [(rc, "") for rc in exit_codes]
+        with mock.patch.object(rendering, "HW_DECODE_ARGS", ["-hwaccel", "test"]), \
+                mock.patch.object(app, "_run_proc", side_effect=results) as run:
+            app._run_video(self.CMD, ".", "failed")
+        return [c.args[0] for c in run.call_args_list]
+
+    def test_gpu_used_with_hardware_encoder(self):
+        self.assertEqual(self.runs("h264_qsv", [0]),
+                         [["ffmpeg", "-hwaccel", "test", *self.CMD[1:]]])
+
+    def test_falls_back_to_software(self):
+        self.assertEqual(self.runs("h264_qsv", [1, 0])[-1], self.CMD)
+
+    def test_software_setting_skips_gpu(self):
+        self.assertEqual(self.runs("libx264", [0]), [self.CMD])
 
 
 class FrameCountTest(unittest.TestCase):
@@ -112,6 +185,32 @@ class EncodeTest(unittest.TestCase):
                                 None, self.path("head.mkv"), self.path("tail.mkv")))
         self.assert_piece("head.mkv", 0.5)
         self.assert_piece("tail.mkv", 0.5)
+
+    def test_unusable_gpu_still_renders_clip(self):
+        # The real arguments on Windows; elsewhere, ones that cannot work.
+        args = rendering.HW_DECODE_ARGS or ["-hwaccel", "d3d11va", "-max_error_rate", "0"]
+        app = RenderApp()
+        app._encoder = "h264_qsv"
+        cmd = _video_cmd(self.make_clip("src.mp4"), VF, "30", 2.0, 0.5, True, ENC, 1,
+                         self.path("body.mkv"), None, self.path("tail.mkv"))
+        with mock.patch.object(rendering, "HW_DECODE_ARGS", args):
+            app._run_video(cmd, self.dir, "failed")
+        self.assert_piece("body.mkv", 1.5)
+        self.assert_piece("tail.mkv", 0.5)
+
+    def test_full_render_keeps_its_whole_length(self):
+        photo = self.make("p.jpg", "-frames:v", "1")
+        clip = self.make_clip("src.mp4")
+        music = self.path("m.mp3")
+        self.run_cmd(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=d=3", music])
+        # Crossfades overlap a video's own footage: 1 + (2 - 2*0.5) + 1 s, + 2 * 0.5 s.
+        expected = 4.0
+        for label, tracks in (("silent", ()), ("music", (music,)), ("playlist", (music, music))):
+            with self.subTest(label):
+                out = self.path(f"{label}.mp4")
+                RenderApp(out, tracks)._do_render([photo, clip, photo])
+                self.assertEqual(self.frames(out), 120)
+                self.assertAlmostEqual(self.audio_seconds(out), expected, delta=0.06)
 
     def test_transition_pieces_have_full_length_audio_and_video(self):
         still = self.make("still.mkv", "-frames:v", "1", "-vf", VF, "-c:v", "ffv1")

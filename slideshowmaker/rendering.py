@@ -7,6 +7,7 @@ self._prog_var / self._rendering, matching the rest of the GUI's threading model
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import concurrent.futures
@@ -43,6 +44,14 @@ _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 # size. (`-loop 1 -i photo` does the opposite: it re-reads, re-decodes and
 # re-filters the full-size file for every output frame.)
 # ---------------------------------------------------------------------------
+
+# Decode video clips on the GPU. Direct3D 11 covers Intel, NVIDIA and AMD on
+# Windows; a codec the GPU doesn't support falls back to software inside ffmpeg.
+# -max_error_rate 0 turns any decode error into a failed run, so a driver glitch
+# is retried in software (see _run_video) rather than leaving damaged frames.
+HW_DECODE_ARGS = (["-hwaccel", "d3d11va", "-max_error_rate", "0"]
+                  if sys.platform == "win32" else [])
+
 
 # iPhones and some other phones store a HEIC photo as a grid of 512px tiles, which
 # ffmpeg exposes as a "stream group". Reading 0:v:0 would yield a single tile.
@@ -653,14 +662,14 @@ class RenderMixin:
                         _photo_cmd(src, photo_vf, fps, body_dur, enc, tpt, clip, still),
                         tmpdir, errmsg)
                 elif before or after:
-                    self._run_tracked(
+                    self._run_video(
                         _video_cmd(path, vf, fps, dur, t_dur, has_audio, enc, tpt,
                                    clip if has_body[i] else None,
                                    piece("head") if before else None,
                                    piece("tail") if after else None),
                         tmpdir, errmsg)
                 else:
-                    self._run_tracked([
+                    self._run_video([
                         "ffmpeg", "-y", "-i", path,
                         *([] if has_audio else _silence_input(dur)),
                         "-vf", f"fps={fps},{vf}",
@@ -1056,6 +1065,17 @@ class RenderMixin:
                 "ffmpeg could not assemble. Update ffmpeg, or convert the photo to JPG."
                 "\n\nffmpeg output:\n" + log[-800:])
         self._run_tracked(_heic_still_cmd(path, vf, "0:v:0", out), cwd, errmsg)
+
+    def _run_video(self, cmd: list[str], cwd: str, errmsg: str) -> None:
+        """Run a command whose first input is a video clip, decoding it on the
+        GPU when one is in use and in software if that fails."""
+        # A working hardware encoder means there is a usable GPU, and choosing
+        # "Software" in the app turns both off.
+        if HW_DECODE_ARGS and self._encoder != "libx264":
+            rc, _ = self._run_proc([cmd[0], *HW_DECODE_ARGS, *cmd[1:]], cwd)
+            if rc == 0 or not self._rendering:
+                return
+        self._run_tracked(cmd, cwd, errmsg)
 
     def _run_proc(self, cmd: list[str], cwd: str | None) -> tuple[int, str]:
         """Run an ffmpeg command synchronously, registering the process so it can
