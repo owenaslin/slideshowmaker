@@ -6,13 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - Much faster photo rendering: each photo is decoded, scaled and captioned once instead of once per output frame
-- Smaller output files when transitions are used: photo segments are no longer stored as all keyframes
+- Faster video clip rendering: each clip is decoded once into its final pieces, and surplus frames (such as 60 fps phone video in a 30 fps slideshow) are dropped before scaling
+- Smaller output files when transitions are used: segments are no longer stored as all keyframes
 - Music playlists are joined losslessly before the final mix instead of being encoded twice
 
 ### Fixed
 - Slideshows with transitions and music lost about one transition length per join from the end
 - Sound from video clips was missing during transitions
-- GIF photos failed to render
+- GIF and HEIC photos failed to render, including iPhone photos stored as tiles
 
 ## [1.0.0] - 2026-06-21
 

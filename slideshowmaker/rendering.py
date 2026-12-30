@@ -44,6 +44,12 @@ _INTERMEDIATE_AUDIO = ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"]
 # re-filters the full-size file for every output frame.)
 # ---------------------------------------------------------------------------
 
+# iPhones and some other phones store a HEIC photo as a grid of 512px tiles, which
+# ffmpeg exposes as a "stream group". Reading 0:v:0 would yield a single tile.
+HEIC_GRID = "0:g:0"
+HEIC_EXTS = {".heic", ".heif"}
+
+
 def _frame_count(dur: float, fps: float) -> int:
     """Whole frames that fit in `dur` (at least one). Rounds down so the video
     never outlasts the piece's audio: the concat demuxer advances by the longer
@@ -87,26 +93,82 @@ def _photo_cmd(path: str, vf: str, fps, body_dur: float, enc: list[str],
     ]
 
 
-def _transition_cmd(a: str, a_start: float | None, b: str, b_is_still: bool,
+def _heic_still_cmd(path: str, vf: str, source: str, still_out: str) -> list[str]:
+    """Write a HEIC photo's finished frame losslessly to `still_out`.
+
+    A separate step from _photo_cmd because holding a frame in the same graph
+    that assembles a tile grid drops most of the repeats (seen in ffmpeg 9)."""
+    return ["ffmpeg", "-y", "-i", path,
+            "-filter_complex", f"[{source}]trim=end_frame=1,{vf}[v]",
+            "-map", "[v]", "-c:v", "ffv1", still_out]
+
+
+def _video_cmd(path: str, vf: str, fps, dur: float, t_dur: float,
+               has_audio: bool, enc: list[str], threads: int,
+               body_out: str | None, head_out: str | None,
+               tail_out: str | None) -> list[str]:
+    """Split a video clip into its body and the `t_dur` of overlap at either end,
+    decoding it once.
+
+    The body is encoded at its exact length with normal keyframes and goes into
+    the final file untouched. The head and tail are only blended into transition
+    pieces, so they are stored near-losslessly with a fast preset. A piece whose
+    path is None is left out (no neighbour on that side, or no body left)."""
+    rate  = float(fps)
+    n_t   = _frame_count(t_dur, rate)
+    start = t_dur if head_out else 0.0
+    end   = dur - t_dur if tail_out else dur
+    tail0 = max(0, _frame_count(dur, rate) - n_t)
+    body0 = n_t if head_out else 0
+    fast  = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12"]
+    pieces = [p for p in (                # (label, out, first frame, frames, from, to, codec)
+        ("h", head_out, 0, n_t, 0.0, t_dur, fast),
+        ("b", body_out, body0, _frame_count(end - start, rate), start, end, enc),
+        ("t", tail_out, tail0, n_t, dur - t_dur, dur, fast),
+    ) if p[1]]
+    k = len(pieces)
+
+    # Drop surplus frames (phones record 60 fps) before paying to scale them.
+    # tpad/apad keep every piece full length if one stream ends early.
+    last = max(first + count for _, _, first, count, *_ in pieces)
+    chains = [
+        f"[0:v:0]fps={fps}:start_time=0,{vf},tpad=stop_mode=clone:stop=-1,"
+        f"trim=end_frame={last},split={k}" + "".join(f"[v{p[0]}0]" for p in pieces),
+        f"[{'0:a:0' if has_audio else '1:a:0'}]aresample=44100:async=1:first_pts=0,"
+        f"aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end={dur:.3f},"
+        f"asplit={k}" + "".join(f"[a{p[0]}0]" for p in pieces),
+    ]
+    outputs: list[str] = []
+    for label, out, first, count, t0, t1, codec in pieces:
+        chains.append(f"[v{label}0]trim=start_frame={first}:end_frame={first + count},"
+                      f"setpts=PTS-STARTPTS[v{label}]")
+        chains.append(f"[a{label}0]atrim=start={t0:.3f}:end={t1:.3f},"
+                      f"asetpts=PTS-STARTPTS[a{label}]")
+        outputs += ["-map", f"[v{label}]", "-map", f"[a{label}]",
+                    *codec, *_INTERMEDIATE_AUDIO, "-threads", str(threads), out]
+    return [
+        "ffmpeg", "-y", "-i", path,
+        *([] if has_audio else _silence_input(dur)),
+        "-filter_complex", ";".join(chains), *outputs,
+    ]
+
+
+def _transition_cmd(a: str, a_is_still: bool, b: str, b_is_still: bool,
                     trans_name: str, t_dur: float, fps, enc: list[str],
                     threads: int, out: str) -> list[str]:
-    """Blend the end of `a` into the start of `b` over `t_dur` seconds.
+    """Blend `a` (end of one slide) into `b` (start of the next) over `t_dur`.
 
-    Each side is either a saved still (a_start None / b_is_still True), held for
-    t_dur over silence, or an encoded video clip carrying its own audio."""
+    Each side is either a photo's saved still, held for t_dur over silence, or
+    the t_dur-long head/tail piece of a video clip with its own audio."""
     inputs: list[str] = []
     chains: list[str] = []
     audio:  list[str] = []
     count = 0
-    for label, src, start in (("va", a, a_start), ("vb", b, None if b_is_still else 0.0)):
-        if start is None:
-            inputs += ["-i", src]
-            chains.append(f"[{count}:v]{_hold_filter(t_dur, fps)}[{label}]")
-            audio.append("")
-        else:
-            inputs += ["-ss", f"{start:.3f}", "-t", f"{t_dur:.3f}", "-i", src]
-            chains.append(f"[{count}:v]fps={fps}[{label}]")
-            audio.append(f"[{count}:a]")
+    for label, src, is_still in (("va", a, a_is_still), ("vb", b, b_is_still)):
+        inputs += ["-i", src]
+        chain = _hold_filter(t_dur, fps) if is_still else f"fps={fps}"
+        chains.append(f"[{count}:v]{chain}[{label}]")
+        audio.append("" if is_still else f"[{count}:a]")
         count += 1
 
     chains.append(f"[va][vb]xfade=transition={trans_name}:"
@@ -473,7 +535,6 @@ class RenderMixin:
             # already includes crossfade padding for still images; t_dur is the
             # capped transition length (0.0 when transitions are off).
             durs, t_dur = self._clip_durations(files, title_image, title_dur)
-            transitions = self.transition_type.get() != "None (Cut)"
 
             paths_in_order = ([title_image] if title_image else []) + list(files)
             # (path, encoded_dur) for every clip; workers fill clips[] by index.
@@ -490,6 +551,7 @@ class RenderMixin:
             tmpdir = tempfile.mkdtemp()
             n      = len(all_inputs)
             clips  = [None] * n          # pre-allocated; workers fill by index
+            has_body = [True] * n        # False when transitions use up a whole clip
             done   = [0]                 # shared counter
             lock   = threading.Lock()
 
@@ -560,75 +622,52 @@ class RenderMixin:
                         f"x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.4:boxborderw=10"
                     )
                     vf_prefix += f",{drawtext_filter}"
-                if ext not in IMAGE_EXTS:   # a photo gets its rate when it is repeated
-                    vf_prefix += f",fps={fps}"
                 vf = f"{vf_prefix},format=yuv420p"
 
                 # Set command inputs and mapping (adding silent audio where necessary)
                 has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
                 enc = encoder_video_args(self._encoder, self._quality)
-                # With transitions, phase 2 trims the body out of a video clip with a
-                # stream-copy (-c copy), which can only cut on keyframes. Encode
-                # every frame as a keyframe (all-intra, -g 1) so those cuts are
-                # frame-exact and the body never re-encodes. The cut path stream-
-                # copy-concats whole clips, so it needs no all-intra. Photos never
-                # need it either: their body is encoded at its exact length here.
-                intra = ["-g", "1"] if transitions else []
+                # With transitions, each clip is encoded only for the time it is
+                # fully on screen; the t_dur overlap at each border is saved
+                # separately for phase 2 to blend (a still for a photo, head/tail
+                # pieces for a video). Nothing is cut or re-encoded afterwards.
+                before   = t_dur > 0 and i > 0
+                after    = t_dur > 0 and i < n - 1
+                body_dur = dur - (int(before) + int(after)) * t_dur
+                has_body[i] = body_dur > 0.5 / float(fps)
+                errmsg   = f"Failed to process '{name}'."
+
+                def piece(kind: str) -> str:
+                    return os.path.join(tmpdir, f"{kind}_{i:05d}.mkv")
 
                 if ext in IMAGE_EXTS:
-                    # Encode only the time the photo is fully on screen; the
-                    # overlap at each border is built in phase 2 from the still.
-                    borders = (1 if i > 0 else 0) + (1 if i < n - 1 else 0)
-                    still = (os.path.join(tmpdir, f"still_{i:05d}.mkv")
-                             if t_dur > 0 and borders else None)
-                    cmd = _photo_cmd(path, vf, fps, dur - borders * t_dur,
-                                     enc, tpt, clip, still)
+                    src, photo_vf = path, vf
+                    still = piece("still") if before or after else None
+                    if ext in HEIC_EXTS:
+                        self._render_heic_still(path, vf, piece("still"), tmpdir, errmsg)
+                        src, photo_vf, still = piece("still"), "null", None
+                    if not self._rendering:
+                        return
+                    self._run_tracked(
+                        _photo_cmd(src, photo_vf, fps, body_dur, enc, tpt, clip, still),
+                        tmpdir, errmsg)
+                elif before or after:
+                    self._run_tracked(
+                        _video_cmd(path, vf, fps, dur, t_dur, has_audio, enc, tpt,
+                                   clip if has_body[i] else None,
+                                   piece("head") if before else None,
+                                   piece("tail") if after else None),
+                        tmpdir, errmsg)
                 else:
-                    # Video clip
-                    if has_audio:
-                        cmd = [
-                            "ffmpeg", "-y",
-                            "-i", path,
-                            "-vf", vf,
-                            "-map", "0:v:0", "-map", "0:a:0",
-                            *enc, *intra,
-                            *_INTERMEDIATE_AUDIO,
-                            "-threads", str(tpt), clip,
-                        ]
-                    else:
-                        cmd = [
-                            "ffmpeg", "-y",
-                            "-i", path,
-                            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                            "-vf", vf,
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            *enc, *intra,
-                            *_INTERMEDIATE_AUDIO,
-                            "-threads", str(tpt), clip,
-                        ]
-
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=tmpdir,   # so drawtext can reference the caption file by basename
-                    stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    text=True, encoding="utf-8", errors="replace",
-                    creationflags=SUBPROCESS_FLAGS,
-                )
-                with self._procs_lock:
-                    self._ffmpeg_procs.append(proc)
-                _, stderr = proc.communicate()
-                with self._procs_lock:
-                    try:
-                        self._ffmpeg_procs.remove(proc)
-                    except ValueError:
-                        pass
-
-                if proc.returncode != 0 and self._rendering:
-                    raise RuntimeError(
-                        f"Failed to process '{name}'.\n\nffmpeg output:\n"
-                        + stderr[-800:]
-                    )
+                    self._run_tracked([
+                        "ffmpeg", "-y", "-i", path,
+                        *([] if has_audio else _silence_input(dur)),
+                        "-vf", f"fps={fps},{vf}",
+                        "-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
+                        *enc, *_INTERMEDIATE_AUDIO,
+                        "-threads", str(tpt), clip,
+                    ], tmpdir, errmsg)
 
                 clips[i] = clip
                 with lock:
@@ -706,68 +745,33 @@ class RenderMixin:
                 # whole span it spans, so memory grows with OUTPUT duration and a
                 # long render aborts with -12 "Cannot allocate memory" — no matter
                 # how few inputs each graph has. So we never let one filtergraph
-                # span the timeline: render each transition as its own ~t_dur clip
-                # (two tiny inputs), stream-copy each video's interior into a "body"
-                # clip (a photo's clip already is its body), then stitch everything with the concat *demuxer* (-c copy),
-                # which uses no filtergraph at all. Every graph touches only
-                # ~t_dur of video, so peak memory is flat for any slideshow length.
-                #
-                # The video body extraction is a pure -c copy (no re-encode): phase 1
-                # encoded these clips all-intra, so the interior cut lands on
-                # keyframes and the body costs only a remux. Only the ~t_dur
-                # transition pieces re-encode.
+                # span the timeline: phase 1 encoded each clip's body at its exact
+                # length and saved its borders separately; here each transition is
+                # rendered as its own ~t_dur clip from those borders (two tiny
+                # inputs), then everything is stitched with the concat *demuxer*
+                # (-c copy), which uses no filtergraph at all. Every graph touches
+                # only ~t_dur of video, so peak memory is flat for any slideshow
+                # length, and only the transitions are encoded in this phase.
                 trans_name = "fade" if self.transition_type.get() == "Crossfade" else "fadeblack"
 
-                # durs / t_dur were computed once up front (and match the lengths
-                # the clips were actually encoded at). Body trimming below removes
-                # t_dur from each border, leaving still images on screen for the
-                # duration the user set.
-                idx        = [i for i in range(len(clips)) if clips[i] is not None]
-                clip_names = [f"clip_{i:05d}.mkv" for i in idx]
-                clip_durs  = [durs[i] for i in idx]
-                is_photo   = [Path(all_inputs[i][0]).suffix.lower() in IMAGE_EXTS for i in idx]
-                stills     = [f"still_{i:05d}.mkv" for i in idx]
-                n          = len(clip_names)
+                is_photo = [Path(p).suffix.lower() in IMAGE_EXTS for p, _ in all_inputs]
 
                 ps = 75 if has_music else 85
                 pe = 85 if has_music else 95
 
                 enc    = encoder_video_args(self._encoder, self._quality)
-                eps    = 0.5 / float(fps)        # sub-frame slack
                 jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
                 piece_order: list[str] = []                     # out_names in order
 
                 for i in range(n):
-                    # Body = clip interior, with the transition overlap trimmed
-                    # off whichever end(s) participate in a crossfade. Pure remux
-                    # (-c copy): the all-intra clips let the cut land on keyframes,
-                    # so the body never re-encodes. -ss before -i for keyframe-
-                    # accurate input seeking; -t after -i bounds the output.
-                    start    = 0.0 if i == 0 else t_dur
-                    end      = clip_durs[i] if i == n - 1 else clip_durs[i] - t_dur
-                    body_dur = end - start
-                    if is_photo[i]:
-                        piece_order.append(clip_names[i])
-                    elif body_dur > eps:
-                        out = f"body_{i:05d}.mkv"
-                        jobs.append((out, [
-                            "ffmpeg", "-y",
-                            "-ss", f"{start:.3f}", "-i", clip_names[i],
-                            "-t", f"{body_dur:.3f}",
-                            "-map", "0", "-c", "copy", out,
-                        ]))
-                        piece_order.append(out)
-
-                    if i < n - 1:
-                        # Transition = crossfade of clip i's tail with clip i+1's
-                        # head, over only t_dur seconds (two tiny inputs).
-                        out     = f"trans_{i:05d}.mkv"
-                        a_start = max(0.0, clip_durs[i] - t_dur)
+                    if has_body[i]:
+                        piece_order.append(f"clip_{i:05d}.mkv")
+                    if t_dur > 0 and i < n - 1:
+                        # Transition = end of clip i blended into the start of i+1.
+                        out = f"trans_{i:05d}.mkv"
                         jobs.append((out, _transition_cmd(
-                            stills[i] if is_photo[i] else clip_names[i],
-                            None if is_photo[i] else a_start,
-                            stills[i + 1] if is_photo[i + 1] else clip_names[i + 1],
-                            is_photo[i + 1],
+                            f"{'still' if is_photo[i] else 'tail'}_{i:05d}.mkv", is_photo[i],
+                            f"{'still' if is_photo[i + 1] else 'head'}_{i + 1:05d}.mkv", is_photo[i + 1],
                             trans_name, t_dur, fps, enc, tpt, out,
                         )))
                         piece_order.append(out)
@@ -1040,10 +1044,22 @@ class RenderMixin:
             tail = "".join(stderr_lines[-40:])
             raise RuntimeError(f"ffmpeg exited with code {rc}.\n\nffmpeg output:\n{tail}")
 
-    def _run_tracked(self, cmd: list[str], cwd: str | None, errmsg: str) -> None:
+    def _render_heic_still(self, path: str, vf: str, out: str, cwd: str, errmsg: str) -> None:
+        """Decode and filter a HEIC photo, tiled (iPhone) or not, to one still."""
+        rc, log = self._run_proc(_heic_still_cmd(path, vf, HEIC_GRID, out), cwd)
+        if rc == 0 or not self._rendering:
+            return
+        if "Tile Grid" in log:
+            # Falling back to the plain stream would silently show one tile.
+            raise RuntimeError(
+                f"{errmsg}\n\nThis HEIC photo is stored as tiles that this version of "
+                "ffmpeg could not assemble. Update ffmpeg, or convert the photo to JPG."
+                "\n\nffmpeg output:\n" + log[-800:])
+        self._run_tracked(_heic_still_cmd(path, vf, "0:v:0", out), cwd, errmsg)
+
+    def _run_proc(self, cmd: list[str], cwd: str | None) -> tuple[int, str]:
         """Run an ffmpeg command synchronously, registering the process so it can
-        be terminated on cancel. Raises RuntimeError with `errmsg` and the stderr
-        tail on non-zero exit (while still rendering)."""
+        be terminated on cancel. Returns (exit code, stderr)."""
         proc = subprocess.Popen(
             cmd, cwd=cwd,
             stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -1058,8 +1074,14 @@ class RenderMixin:
                 self._ffmpeg_procs.remove(proc)
             except ValueError:
                 pass
-        if proc.returncode != 0 and self._rendering:
-            raise RuntimeError(errmsg + "\n\nffmpeg output:\n" + (stderr or "")[-800:])
+        return proc.returncode, stderr or ""
+
+    def _run_tracked(self, cmd: list[str], cwd: str | None, errmsg: str) -> None:
+        """_run_proc, raising RuntimeError with `errmsg` and the stderr tail on
+        non-zero exit (while still rendering)."""
+        rc, stderr = self._run_proc(cmd, cwd)
+        if rc != 0 and self._rendering:
+            raise RuntimeError(errmsg + "\n\nffmpeg output:\n" + stderr[-800:])
 
     def _on_render_complete(self, error: str | None) -> None:
         was_rendering = self._rendering
