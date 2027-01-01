@@ -13,14 +13,16 @@ import sys
 import tempfile
 import threading
 import concurrent.futures
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from .color import AS_BT709, HDR_TRANSFERS, TO_BT709, write_hdr_lut
 from .constants import RES_VALUES, IMAGE_EXTS, HEIC_EXTS, HEIC_GRID, SUBPROCESS_FLAGS
 from .ffmpeg_utils import (
     cached_duration,
     cached_has_audio,
+    cached_video_color,
     cached_audio_duration,
     peek_audio_duration,
     detect_video_encoder,
@@ -63,7 +65,7 @@ def _concat_entry(path: str, dur: float | None = None) -> str:
 # Decode video clips on the GPU. Direct3D 11 covers Intel, NVIDIA and AMD on
 # Windows; a codec the GPU doesn't support falls back to software inside ffmpeg.
 # -max_error_rate 0 turns any decode error into a failed run, so a driver glitch
-# is retried in software (see _run_video) rather than leaving damaged frames.
+# is retried in software (see _run_encode) rather than leaving damaged frames.
 HW_DECODE_ARGS = (["-hwaccel", "d3d11va", "-max_error_rate", "0"]
                   if sys.platform == "win32" else [])
 
@@ -529,6 +531,17 @@ class RenderMixin:
         workers   = min(workers, encoder_sessions(self._encoder))
         tpt       = max(1, cpu // workers)    # threads per worker (e.g. 4)
 
+        # Photos and transitions are light: mostly one thread decoding or
+        # blending, then a quick encode. Run more of them at once, but fewer at
+        # 4K, where each large photo can take close to 1 GB of memory.
+        big           = max(int(v) for v in res.split(":")) > 1920
+        light_workers = max(workers, min(4 if big else 8, cpu, encoder_sessions(self._encoder)))
+        video_slots   = threading.Semaphore(workers)
+
+        def threads_each(jobs: int) -> int:
+            """Encoder threads for each of `jobs` light jobs sharing the CPU."""
+            return max(1, cpu // min(light_workers, jobs))
+
         tmpdir:              str | None = None
         clips_concat_path:  str | None = None
         tmp_video:           str | None = None
@@ -568,10 +581,11 @@ class RenderMixin:
             clips  = [None] * n          # pre-allocated; workers fill by index
             has_body = [True] * n        # False when transitions use up a whole clip
             done   = [0]                 # shared counter
+            self._write_hdr_luts(paths_in_order, tmpdir)
             lock   = threading.Lock()
 
             self.after(0, lambda: self._set_status(
-                f"Encoding {n} clips with {workers} parallel workers…"
+                f"Encoding {n} clips, up to {light_workers} at a time…"
             ))
 
             def encode_clip(i: int, path: str, clip_dur: float) -> None:
@@ -595,13 +609,14 @@ class RenderMixin:
                     # cover the frame: boxblur cost grows with pixel count, so
                     # blurring at ~120p instead of full res is far cheaper (a big
                     # win at 4K) and looks identical once it's this blurred. The
-                    # small radius is enough at that size.
+                    # small radius is enough at that size. format=auto because
+                    # overlay's default loses full-range levels on older ffmpeg.
                     vf_prefix = (
                         f"split[s0][s1];"
                         f"[s0]scale=-2:120,boxblur=4,"
                         f"scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}[bg];"
                         f"[s1]scale={rw}:{rh}:force_original_aspect_ratio=decrease[fg];"
-                        f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
+                        f"[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2:format=auto"
                     )
                 else:
                     vf_prefix = (
@@ -627,22 +642,27 @@ class RenderMixin:
                     None,
                 )
                 if caption and font_file:
+                    # Sized for 1080p and scaled to match at other resolutions.
+                    unit = min(int(rw), int(rh)) / 1080
                     cap_file = os.path.join(tmpdir, f"caption_{i:05d}.txt")
                     with open(cap_file, "w", encoding="utf-8") as cf:
                         cf.write(caption)
                     font_esc = font_file.replace(":", r"\:")
                     drawtext_filter = (
                         f"drawtext=textfile='caption_{i:05d}.txt':expansion=none:"
-                        f"fontfile='{font_esc}':fontsize=36:fontcolor=white:"
-                        f"x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.4:boxborderw=10"
+                        f"fontfile='{font_esc}':fontsize={unit * 36:.0f}:fontcolor=white:"
+                        f"x=(w-text_w)/2:y=h-{unit * 100:.0f}:box=1:boxcolor=black@0.4:"
+                        f"boxborderw={unit * 10:.0f}"
                     )
                     vf_prefix += f",{drawtext_filter}"
-                vf = f"{vf_prefix},format=yuv420p"
+                color_in, color_out = "", TO_BT709
+                if ext not in IMAGE_EXTS:
+                    color_in, color_out = self._video_color_filters(path, res)
+                vf = f"{color_in}{vf_prefix},{color_out}"
 
                 # Set command inputs and mapping (adding silent audio where necessary)
                 has_audio = (ext not in IMAGE_EXTS) and (not self.mute_videos.get()) and cached_has_audio(path)
 
-                enc = encoder_video_args(self._encoder, self._quality)
                 # With transitions, each clip is encoded only for the time it is
                 # fully on screen; the t_dur overlap at each border is saved
                 # separately for phase 2 to blend (a still for a photo, head/tail
@@ -664,25 +684,32 @@ class RenderMixin:
                         src, photo_vf, still = piece("still"), "null", None
                     if not self._rendering:
                         return
-                    self._run_tracked(
-                        _photo_cmd(src, photo_vf, fps, body_dur, enc, tpt, clip, still),
-                        tmpdir, errmsg)
-                elif before or after:
-                    self._run_video(
-                        _video_cmd(path, vf, fps, dur, t_dur, has_audio, enc, tpt,
-                                   clip if has_body[i] else None,
-                                   piece("head") if before else None,
-                                   piece("tail") if after else None),
+                    self._run_encode(
+                        lambda enc: _photo_cmd(src, photo_vf, fps, body_dur, enc,
+                                               threads_each(n), clip, still),
                         tmpdir, errmsg)
                 else:
-                    self._run_video([
-                        "ffmpeg", "-y", "-i", path,
-                        *([] if has_audio else _silence_input(dur)),
-                        "-vf", f"fps={fps},{vf}",
-                        "-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
-                        *enc, *_INTERMEDIATE_AUDIO,
-                        "-threads", str(tpt), clip,
-                    ], tmpdir, errmsg)
+                    if before or after:
+                        def video_cmd(enc: list[str]) -> list[str]:
+                            return _video_cmd(
+                                path, vf, fps, dur, t_dur, has_audio, enc, tpt,
+                                clip if has_body[i] else None,
+                                piece("head") if before else None,
+                                piece("tail") if after else None)
+                    else:
+                        def video_cmd(enc: list[str]) -> list[str]:
+                            return [
+                                "ffmpeg", "-y", "-i", path,
+                                *([] if has_audio else _silence_input(dur)),
+                                "-vf", f"fps={fps},{vf}",
+                                "-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
+                                *enc, *_INTERMEDIATE_AUDIO,
+                                "-threads", str(tpt), clip,
+                            ]
+                    with video_slots:   # heavier than photos, so fewer at once
+                        if not self._rendering:
+                            return
+                        self._run_encode(video_cmd, tmpdir, errmsg, is_video=True)
 
                 clips[i] = clip
                 with lock:
@@ -694,7 +721,7 @@ class RenderMixin:
                     f"Encoded {c}/{n}: {nm}"
                 ))
 
-            ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=light_workers)
             try:
                 futs = [ex.submit(encode_clip, i, p, d) for i, (p, d) in enumerate(all_inputs)]
                 for fut in concurrent.futures.as_completed(futs):
@@ -766,8 +793,7 @@ class RenderMixin:
                 ps = 75 if has_music else 85
                 pe = 85 if has_music else 95
 
-                enc    = encoder_video_args(self._encoder, self._quality)
-                jobs:        list[tuple[str, list[str]]] = []   # (out_name, cmd)
+                jobs:        list[tuple[str, Callable]] = []    # (out_name, enc -> cmd)
                 piece_order: list[tuple[str, float]] = []       # (out_name, dur) in order
 
                 for i in range(n):
@@ -777,10 +803,10 @@ class RenderMixin:
                     if t_dur > 0 and i < n - 1:
                         # Transition = end of clip i blended into the start of i+1.
                         out = f"trans_{i:05d}.mkv"
-                        jobs.append((out, _transition_cmd(
+                        jobs.append((out, lambda enc, i=i, out=out: _transition_cmd(
                             f"{'still' if is_photo[i] else 'tail'}_{i:05d}.mkv", is_photo[i],
                             f"{'still' if is_photo[i + 1] else 'head'}_{i + 1:05d}.mkv", is_photo[i + 1],
-                            trans_name, t_dur, fps, enc, tpt, out,
+                            trans_name, t_dur, fps, enc, threads_each(n - 1), out,
                         )))
                         piece_order.append((out, t_dur))
 
@@ -791,11 +817,11 @@ class RenderMixin:
                 jdone = [0]
                 jlock = threading.Lock()
 
-                def run_job(name: str, cmd: list[str]) -> None:
+                def run_job(name: str, make_cmd: Callable) -> None:
                     if not self._rendering:
                         return
-                    self._run_tracked(
-                        cmd, tmpdir,
+                    self._run_encode(
+                        make_cmd, tmpdir,
                         f"Failed to build transition piece '{name}'.",
                     )
                     with jlock:
@@ -809,9 +835,9 @@ class RenderMixin:
 
                 # Pieces are independent — run them in parallel (bounded by the
                 # encoder's session limit, like the clip-encode phase).
-                ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=light_workers)
                 try:
-                    futs = [ex.submit(run_job, nm, cmd) for nm, cmd in jobs]
+                    futs = [ex.submit(run_job, nm, make_cmd) for nm, make_cmd in jobs]
                     for fut in concurrent.futures.as_completed(futs):
                         if not self._rendering:
                             break
@@ -1059,16 +1085,48 @@ class RenderMixin:
                 "\n\nffmpeg output:\n" + log[-800:])
         self._run_tracked(_heic_still_cmd(path, vf, "0:v:0", out), cwd, errmsg)
 
-    def _run_video(self, cmd: list[str], cwd: str, errmsg: str) -> None:
-        """Run a command whose first input is a video clip, decoding it on the
-        GPU when one is in use and in software if that fails."""
-        # A working hardware encoder means there is a usable GPU, and choosing
-        # "Software" in the app turns both off.
-        if HW_DECODE_ARGS and self._encoder != "libx264":
-            rc, _ = self._run_proc([cmd[0], *HW_DECODE_ARGS, *cmd[1:]], cwd)
-            if rc == 0 or not self._rendering:
-                return
-        self._run_tracked(cmd, cwd, errmsg)
+    def _write_hdr_luts(self, paths: list[str], folder: str) -> None:
+        """Write the conversion table for each kind of HDR among the videos."""
+        for p in paths:
+            if Path(p).suffix.lower() in IMAGE_EXTS:
+                continue
+            kind = HDR_TRANSFERS.get(cached_video_color(p)[1])
+            lut  = os.path.join(folder, f"{kind}.cube")
+            if kind and not os.path.exists(lut):
+                write_hdr_lut(lut, kind)
+
+    def _video_color_filters(self, path: str, res: str) -> tuple[str, str]:
+        """Filters to put before (empty, or with a trailing comma) and after a
+        video's scaling so that it comes out as SDR BT.709."""
+        matrix, transfer, color_range = cached_video_color(path)
+        kind = HDR_TRANSFERS.get(transfer)
+        if kind:
+            # Shrink first: the table is applied to every pixel. ffmpeg runs in
+            # the folder that holds it, so the name needs no escaping.
+            return (f"scale={res}:force_original_aspect_ratio=decrease:in_color_matrix=bt2020,"
+                    f"format=gbrp10le,lut3d=file={kind}.cube,", TO_BT709)
+        # Players take unlabelled HD video as BT.709, so leave its values alone.
+        if matrix in ("bt709", "unknown") and color_range != "pc":
+            return "", AS_BT709
+        return "", TO_BT709
+
+    def _run_encode(self, make_cmd: Callable[[list[str]], list[str]], cwd: str,
+                    errmsg: str, is_video: bool = False) -> None:
+        """Run make_cmd(encoder args). Anything the GPU fails at is redone without
+        it, so a driver problem or a busy encoder costs time, not the render.
+
+        `is_video` marks a command whose first input is a video clip, which is
+        then decoded on the GPU too. Choosing "Software" in the app skips both."""
+        if self._encoder != "libx264":
+            cmd = make_cmd(encoder_video_args(self._encoder, self._quality))
+            attempts = [cmd]
+            if is_video and HW_DECODE_ARGS:
+                attempts.insert(0, [cmd[0], *HW_DECODE_ARGS, *cmd[1:]])
+            for attempt in attempts:
+                rc, _ = self._run_proc(attempt, cwd)
+                if rc == 0 or not self._rendering:
+                    return
+        self._run_tracked(make_cmd(encoder_video_args("libx264", self._quality)), cwd, errmsg)
 
     @contextmanager
     def _tracked_process(self, cmd: list[str], cwd: str | None) -> Iterator[subprocess.Popen]:

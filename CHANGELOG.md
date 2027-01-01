@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - Much faster photo rendering: each photo is decoded, scaled and captioned once instead of once per output frame
 - Faster video clip rendering: each clip is decoded once into its final pieces, and surplus frames (such as 60 fps phone video in a 30 fps slideshow) are dropped before scaling
 - Video clips are decoded on the graphics chip on Windows when hardware encoding is in use, with automatic software fallback
+- More photos and transitions are processed at once, especially with Intel graphics
 - Smaller output files when transitions are used: segments are no longer stored as all keyframes
 - Music playlists are joined losslessly before the final mix instead of being encoded twice
 
@@ -25,6 +26,14 @@ All notable changes to this project will be documented in this file.
 - Checkboxes scale with the display's DPI
 - On macOS and Linux, a missing ffmpeg shows install instructions instead of
   offering a Windows download
+- Photos and videos now show the right colors when mixed; one or the other was
+  slightly off, because they use different color standards
+- HDR video, such as most iPhone clips, is converted to standard colors instead of
+  looking washed out
+- If the graphics chip fails partway through, that piece is redone in software
+  instead of the whole render failing
+- Captions keep the same relative size at every resolution; they were half-size at 4K
+- Large photos on slow or cloud-synced drives are less likely to be marked invalid
 - GIF and HEIC photos now render, including iPhone photos stored as tiles, which
   also get thumbnails
 

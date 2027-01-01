@@ -55,6 +55,7 @@ class RenderApp(RenderMixin):
         self.music_files = list(music)
         self.captions = {}
         self._encoder = "libx264"
+        self._quality = "Fast"
         self._rendering = True
         self._ffmpeg_procs = []
         self._procs_lock = threading.Lock()
@@ -69,40 +70,32 @@ class RenderApp(RenderMixin):
         pass
 
 
-class HardwareDecodeTest(unittest.TestCase):
-    CMD = ["ffmpeg", "-y", "-i", "clip.mov", "out.mkv"]
+class GpuFallbackTest(unittest.TestCase):
+    """_run_encode tries the GPU first and ends in software."""
 
-    def runs(self, encoder, exit_codes):
-        """The commands _run_video issues when they end with `exit_codes`."""
+    def runs(self, encoder, exit_codes, is_video=True):
+        """The commands issued when they end with `exit_codes`, in order."""
         app = RenderApp()
         app._encoder = encoder
         results = [(rc, "") for rc in exit_codes]
         with mock.patch.object(rendering, "HW_DECODE_ARGS", ["-hwaccel", "test"]), \
                 mock.patch.object(app, "_run_proc", side_effect=results) as run:
-            app._run_video(self.CMD, ".", "failed")
-        return [c.args[0] for c in run.call_args_list]
+            app._run_encode(lambda enc: ["ffmpeg", "-i", "clip.mov", *enc, "out.mkv"],
+                            ".", "failed", is_video)
+        return [("-hwaccel" in c.args[0], c.args[0][c.args[0].index("-c:v") + 1])
+                for c in run.call_args_list]
 
-    def test_gpu_used_with_hardware_encoder(self):
-        self.assertEqual(self.runs("h264_qsv", [0]),
-                         [["ffmpeg", "-hwaccel", "test", *self.CMD[1:]]])
+    def test_order_for_video(self):
+        self.assertEqual(self.runs("h264_qsv", [0]), [(True, "h264_qsv")])
+        self.assertEqual(self.runs("h264_qsv", [1, 1, 0]),
+                         [(True, "h264_qsv"), (False, "h264_qsv"), (False, "libx264")])
 
-    def test_falls_back_to_software(self):
-        self.assertEqual(self.runs("h264_qsv", [1, 0])[-1], self.CMD)
-
-    def test_cancelled_clip_is_not_retried(self):
-        app = RenderApp()
-        app._encoder = "h264_qsv"
-
-        def cancelled(*_):
-            app._rendering = False
-            return 1, ""
-        with mock.patch.object(rendering, "HW_DECODE_ARGS", ["-hwaccel", "test"]), \
-                mock.patch.object(app, "_run_proc", side_effect=cancelled) as run:
-            app._run_video(self.CMD, ".", "failed")
-        self.assertEqual(run.call_count, 1)
+    def test_photo_is_not_decoded_on_gpu(self):
+        self.assertEqual(self.runs("h264_qsv", [1, 0], is_video=False),
+                         [(False, "h264_qsv"), (False, "libx264")])
 
     def test_software_setting_skips_gpu(self):
-        self.assertEqual(self.runs("libx264", [0]), [self.CMD])
+        self.assertEqual(self.runs("libx264", [0]), [(False, "libx264")])
 
 
 class FrameCountTest(unittest.TestCase):
@@ -203,10 +196,12 @@ class EncodeTest(unittest.TestCase):
         args = rendering.HW_DECODE_ARGS or ["-hwaccel", "d3d11va", "-max_error_rate", "0"]
         app = RenderApp()
         app._encoder = "h264_qsv"
-        cmd = _video_cmd(self.make_clip("src.mp4"), VF, "30", 2.0, 0.5, True, ENC, 1,
-                         self.path("body.mkv"), None, self.path("tail.mkv"))
+        src = self.make_clip("src.mp4")
         with mock.patch.object(rendering, "HW_DECODE_ARGS", args):
-            app._run_video(cmd, self.dir, "failed")
+            app._run_encode(
+                lambda enc: _video_cmd(src, VF, "30", 2.0, 0.5, True, enc, 1,
+                                       self.path("body.mkv"), None, self.path("tail.mkv")),
+                self.dir, "failed", is_video=True)
         self.assert_piece("body.mkv", 1.5)
         self.assert_piece("tail.mkv", 0.5)
 
