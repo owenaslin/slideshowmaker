@@ -67,7 +67,9 @@ class MediaMixin:
         try:
             result = subprocess.run(
                 ["ffmpeg", "-v", "error", "-i", path, "-vframes", "1", "-f", "null", "-"],
-                capture_output=True, timeout=5, creationflags=SUBPROCESS_FLAGS,
+                # Generous: several large photos decode at once, maybe from
+                # a slow or cloud-synced folder, and a timeout means "invalid".
+                capture_output=True, timeout=20, creationflags=SUBPROCESS_FLAGS,
             )
             return result.returncode == 0
         except Exception:

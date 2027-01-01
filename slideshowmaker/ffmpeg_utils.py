@@ -139,6 +139,7 @@ _probe_lock = threading.Lock()
 _duration_cache: dict[str, float] = {}
 _has_audio_cache: dict[str, bool] = {}
 _audio_dur_cache: dict[str, float] = {}
+_video_color_cache: dict[str, tuple[str, str, str]] = {}
 
 
 def _mtime(path: str) -> float:
@@ -156,6 +157,35 @@ def cached_duration(path: str) -> float:
     val = ffprobe_duration(path)
     with _probe_lock:
         _duration_cache[key] = val
+    return val
+
+
+def ffprobe_video_color(path: str) -> tuple[str, str, str]:
+    """(matrix, transfer, range) a video declares, such as ("bt2020nc",
+    "arib-std-b67", "tv") for iPhone HDR; "unknown" for what it doesn't say."""
+    found: dict[str, str] = {}
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries", "stream=color_space,color_transfer,color_range",
+             "-of", "default=noprint_wrappers=1", path],
+            capture_output=True, text=True, timeout=15,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        found = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    except Exception:
+        pass
+    return tuple(found.get(k, "unknown") for k in ("color_space", "color_transfer", "color_range"))
+
+
+def cached_video_color(path: str) -> tuple[str, str, str]:
+    key = f"{path}:{_mtime(path)}"
+    with _probe_lock:
+        if key in _video_color_cache:
+            return _video_color_cache[key]
+    val = ffprobe_video_color(path)
+    with _probe_lock:
+        _video_color_cache[key] = val
     return val
 
 
@@ -227,7 +257,7 @@ _ENCODER_SPECS: dict[str, dict] = {
         "template": ["-c:v", "h264_qsv", "-preset", "{preset}", "-global_quality", "{q}"],
         "presets":  {"Fast": "veryfast", "Balanced": "faster", "High quality": "medium"},
         "q":        {"Fast": 25, "Balanced": 23, "High quality": 20},
-        "sessions": 3,
+        "sessions": 6,
     },
     "h264_nvenc": {
         "template": ["-c:v", "h264_nvenc", "-preset", "{preset}", "-cq", "{q}"],

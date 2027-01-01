@@ -87,6 +87,7 @@ slideshowmaker/
   music.py        — music playlist and BPM estimator
   preview.py      — thumbnail previews
   rendering.py    — ffmpeg encode pipeline
+  color.py        — color matching and HDR conversion
   ffmpeg_utils.py — encoder detection and probing
   ffmpeg_setup.py — startup ffmpeg check, optional download (Windows)
   settings.py     — timing controls and output picker
